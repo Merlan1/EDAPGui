@@ -1,4 +1,5 @@
 from __future__ import annotations
+import threading
 import time
 import cv2
 import numpy as np
@@ -29,6 +30,8 @@ class OCR:
         """
         self.ap = ed_ap
         self.screen = screen
+        # PaddleOCR crashes the process if two threads use it at the same time, i.e. the SCO monitoring and the autopilot
+        self._predict_lock = threading.Lock()
         if self.ap.config['OCRMobile']:
             self.paddleocr = PaddleOCR(
                 use_doc_orientation_classify=False,
@@ -120,7 +123,8 @@ class OCR:
         try:
             # Remove Alpha channel if it exists
             image2 = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
-            ocr_data = self.paddleocr.predict(image2)
+            with self._predict_lock:
+                ocr_data = self.paddleocr.predict(image2)
 
             if ocr_data is None:
                 return None, None
@@ -171,7 +175,8 @@ class OCR:
         try:
             # Remove Alpha channel if it exists
             image2 = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
-            ocr_data = self.paddleocr.predict(image2)
+            with self._predict_lock:
+                ocr_data = self.paddleocr.predict(image2)
 
             # elapsed_time = time.time() - start_time
             # print(f"OCR took {elapsed_time} secs")

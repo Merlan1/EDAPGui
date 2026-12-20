@@ -153,6 +153,7 @@ class APGui:
         }
 
         self.gui_loaded = False
+        self.CON_A_running = False  # Used by the callback, so set it before the first message
         self.log_buffer = queue.Queue()
         self.callback('log', f'Starting ED Autopilot {EDAP_VERSION}.')
 
@@ -296,6 +297,11 @@ class APGui:
 
     # callback from the EDAP, to configure GUI items
     def callback(self, msg, body=None):
+        # Show what the autopilot does in the Colonization tab as well. The target readings are too many to be useful.
+        if (msg in ('log', 'log+vce', 'statusline') and self.CON_A_running and body
+                and not body.startswith('Compass-Target error')):
+            self.ed_ap.construction.add_activity(body)
+
         if msg == 'log':
             self.log_msg(body)
         elif msg == 'log+vce':
@@ -347,6 +353,10 @@ class APGui:
             logger.debug("Detected 'single_waypoint_stop' callback msg")
             self.checkboxvar['Single Waypoint Assist'].set(0)
             self.check_cb('Single Waypoint Assist')
+        elif msg == 'construction_stop':
+            logger.debug("Detected 'construction_stop' callback msg")
+            self.checkboxvar['Construction Assist'].set(0)
+            self.check_cb('Construction Assist')
 
         elif msg == 'stop_all_assists':
             logger.debug("Detected 'stop_all_assists' callback msg")
@@ -371,6 +381,9 @@ class APGui:
 
             self.checkboxvar['Single Waypoint Assist'].set(0)
             self.check_cb('Single Waypoint Assist')
+
+            self.checkboxvar['Construction Assist'].set(0)
+            self.check_cb('Construction Assist')
 
         elif msg == 'jumpcount':
             self.update_jumpcount(body)
@@ -531,6 +544,32 @@ class APGui:
         self.SWP_A_running = False
         self.log_msg("Single Waypoint Assist stop")
         self.ed_ap.vce.say("Single Waypoint Assist Off")
+        self.update_statusline("Idle")
+
+    def start_construction_assist(self) -> bool:
+        """ Start hauling to the construction site selected in the Colonization tab. """
+        logger.debug("Entered: start_construction_assist")
+        if (self.SWP_A_running or
+                any(self.checkboxvar[field].get() for field in self.lab_ck)):
+            self.log_msg("Stop the other assists before starting Construction Assist.")
+            return False
+
+        market_id = self.colonize_tab.prepare_construction_assist()
+        if market_id is None:
+            return False
+
+        self.ed_ap.set_construction_assist(market_id, True)
+        self.CON_A_running = True
+        self.log_msg("Construction Assist start")
+        self.ed_ap.vce.say("Construction Assist On")
+        return True
+
+    def stop_construction_assist(self):
+        logger.debug("Entered: stop_construction_assist")
+        self.ed_ap.set_construction_assist(None, False)
+        self.CON_A_running = False
+        self.log_msg("Construction Assist stop")
+        self.ed_ap.vce.say("Construction Assist Off")
         self.update_statusline("Idle")
 
     def about(self):
@@ -940,6 +979,18 @@ class APGui:
             elif self.checkboxvar['Single Waypoint Assist'].get() == 0 and self.SWP_A_running == True:
                 self.stop_single_waypoint_assist()
 
+        if field == 'Construction Assist':
+            if self.checkboxvar['Construction Assist'].get() == 1 and self.CON_A_running == False:
+                if self.start_construction_assist():
+                    for lab in self.lab_ck.values():
+                        lab.config(state='disabled')
+                else:
+                    self.checkboxvar['Construction Assist'].set(0)
+            elif self.checkboxvar['Construction Assist'].get() == 0 and self.CON_A_running == True:
+                self.stop_construction_assist()
+                for lab in self.lab_ck.values():
+                    lab.config(state='active')
+
         if field == 'Debug Overlay':
             if self.checkboxvar['Debug Overlay'].get():
                 self.ed_ap.debug_overlay = True
@@ -1048,7 +1099,9 @@ class APGui:
         tab_colonize_editor = ttk.Frame(self._nb)
         tab_colonize_editor.grid_columnconfigure(0, weight=1)
         self._nb.add(tab_colonize_editor, text="Colonization")
-        self.colonize_tab = ColonizeEditorTab(self.ed_ap, self.callback)
+        self.checkboxvar['Construction Assist'] = tk.BooleanVar()
+        self.colonize_tab = ColonizeEditorTab(self.ed_ap, self.callback, self.checkboxvar['Construction Assist'],
+                                              lambda: self.check_cb('Construction Assist'))
         self.colonize_tab.create_waypoints_tab(tab_colonize_editor)
         self.colonize_tab.frame.pack(fill="both", expand=True)
 
@@ -1366,4 +1419,9 @@ def main():
 
 
 if __name__ == "__main__":
+    # A crash in a native library (i.e. OCR) leaves no message in the normal log
+    import faulthandler
+    crash_log = open('autopilot-crash.log', 'a')
+    faulthandler.enable(crash_log)
+
     main()

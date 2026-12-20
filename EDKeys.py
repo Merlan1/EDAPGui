@@ -4,14 +4,14 @@ import json
 from os import environ, listdir
 import os
 from os.path import getmtime, isfile, join
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, final
 from xml.etree.ElementTree import parse
 
 import win32gui
 import xmltodict
 
-from Screen import set_focus_elite_window
+from Screen import elite_window_has_focus, set_focus_elite_window
 from directinput import *
 from EDlogger import logger
 
@@ -32,6 +32,7 @@ class EDKeys:
         self.key_def_hold_time = 0.2  # Default hold time for a key press
         self.key_repeat_delay = 0.1  # Delay between key press repeats
         self.activate_window = False
+        self.abort_hold = None  # Optional function. A long key press ends early when it returns True.
 
         self.keys_to_obtain = [
             'YawLeftButton',
@@ -179,9 +180,9 @@ class EDKeys:
                             binding['mods'].append(SCANCODE[mod])
                         if hold is not None:
                             binding['hold'] = True
-                except KeyError:
-                    print("Unrecognised key '" + (
-                        json.dumps(binding) if binding else '?') + "' for bind '" + item.tag + "'")
+                except KeyError as e:
+                    print(f"Unrecognised key {e} for bind '{item.tag}'")
+                    binding = None  # Do not keep a partial binding, as it has no key to press or release
                 if binding is not None:
                     direct_input_keys[item.tag] = binding
 
@@ -253,6 +254,19 @@ class EDKeys:
         logger.info(f'Latest keybindings file:{latest_bindings}')
         return latest_bindings
 
+    def _ensure_focus(self):
+        """ Make sure that ED gets the keystrokes. Otherwise they go to another program and the ship does not react. """
+        if elite_window_has_focus():
+            return
+        logger.warning("Elite is not the active window, activating it.")
+        for _ in range(10):
+            set_focus_elite_window()
+            sleep(0.2)
+            if elite_window_has_focus():
+                return
+        self.ap_ckb('log', "ERROR: Could not activate the Elite window. Click on it and start again.")
+        raise Exception("Could not activate the Elite window.")
+
     def send_key(self, type, key):
         # Focus Elite window if configured
         if self.activate_window:
@@ -263,6 +277,18 @@ class EDKeys:
             ReleaseKey(key)
         else:
             PressKey(key)
+
+    def _sleep_hold(self, hold: float):
+        """ Wait while a key is held. Long turns end early if we have to react to something. """
+        if self.abort_hold is None or hold < 1.5:
+            sleep(hold)
+            return
+        end = monotonic() + hold
+        while (left := end - monotonic()) > 0:
+            sleep(min(left, 0.5))
+            if end - monotonic() > 0.1 and self.abort_hold():
+                logger.debug('Key press ended early')
+                return
 
     def send(self, key_binding, hold=None, repeat=1, repeat_delay=None, state=None):
         """ Send a key based on the defined keybind
@@ -287,6 +313,10 @@ class EDKeys:
             hold) + ',repeat:' + str(
             repeat) + ',repeat_delay:' + str(repeat_delay) + ',state:' + str(state))
 
+        # Always allow a release, so that no key stays pressed
+        if state != 0:
+            self._ensure_focus()
+
         for i in range(repeat):
             # Focus Elite window if configured.
             if self.activate_window:
@@ -303,7 +333,7 @@ class EDKeys:
             if state is None:
                 if hold:
                     if hold > 0.0:
-                        sleep(hold)
+                        self._sleep_hold(hold)
                 else:
                     if self.key_def_hold_time > 0.0:
                         sleep(self.key_def_hold_time)

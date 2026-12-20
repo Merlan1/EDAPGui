@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import traceback
 from math import atan, degrees, tan, radians
 import random
@@ -10,6 +11,7 @@ from typing import TypedDict
 
 import cv2
 
+from ConstructionAssist import ConstructionAssist, CONSTRUCTION_CONFIG, display_name
 from EDAPColonizeEditor import read_json_file, write_json_file
 from EDFSS import EDFSS
 from EDPlayerSettings import EDPlayerSettings
@@ -35,6 +37,7 @@ from NavRouteParser import NavRouteParser
 from OCR import OCR
 from EDNavigationPanel import EDNavigationPanel
 from Overlay import *
+from Screen_Regions import get_centred_image
 from StatusParser import StatusParser
 from Voice import *
 from Robigo import *
@@ -53,7 +56,8 @@ Author: sumzer0@yahoo.com
 
 
 # Exception class used to unroll the call tree to to stop execution
-class EDAP_Interrupt(Exception):
+# Based on BaseException, so that 'except Exception' (i.e. in OCR) does not swallow a request to stop
+class EDAP_Interrupt(BaseException):
     pass
 
 
@@ -91,6 +95,14 @@ class CompassOffset(TypedDict):
     yaw: float
 
 
+class PlanetAhead(Exception):
+    """ We are flying towards a planet while aligning, so it is between us and the target. """
+
+
+class JumpStarted(Exception):
+    """ The hyperspace jump started while we were still aligning. """
+
+
 class EDAutopilot:
 
     def __init__(self, cb, do_thread=True):
@@ -112,6 +124,13 @@ class EDAutopilot:
         self._fss_screen = None
         self._mach_learn = None
         self._sc_disengage_active = False  # Is SC Disengage active
+        self._charge_while_aligning = False
+        self._escaping = False  # Are we getting away from an attacker?
+        self._doubtful_compasses = 0  # Pictures saved
+        self._compass_look = None
+        self._charged_while_aligning = False  # Was the FSD turned on by the current alignment?
+        self._avoid_planets = False  # Stop aligning if a planet is in the way?
+        self.sca_requested_for = ''  # Target that the Supercruise Assist module was turned on for. The button is a toggle.
         self.ship_tst_roll_enabled = False
         self.ship_tst_pitch_enabled = False
         self.ship_tst_yaw_enabled = False
@@ -143,6 +162,8 @@ class EDAutopilot:
         self.robigo_assist_enabled = False
         self.dss_assist_enabled = False
         self.single_waypoint_enabled = False
+        self.construction_assist_enabled = False
+        self._construction_market_id = None
 
         # Create instance of each of the needed Classes
         self.scr = Screen.Screen(cb)
@@ -169,9 +190,11 @@ class EDAutopilot:
         self.scrReg = Screen_Regions.Screen_Regions(self.scr, self.templ)
         self.jn = EDJournal(cb)
         self.keys = EDKeys(cb)
+        self.keys.abort_hold = self._pulled_out
         self.afk_combat = AFK_Combat(self, self.keys, self.jn, self.vce)
         self.waypoint = EDWayPoint(self, cb, self.jn.ship_state()['odyssey'])
         self.robigo = Robigo(self)
+        self.construction = ConstructionAssist(self, cb)
         self.status = StatusParser()
         self.nav_route = NavRouteParser()
         self.ship_control = EDShipControl(self, self.scr, self.keys, cb)
@@ -368,6 +391,7 @@ class EDAutopilot:
             "PlanetDepartureSCOTime": 5.0,  # SCO boost time when leaving planet in secs
             "FleetCarrierMonitorCAPIDataPath": "",  # EDMC Fleet Carrier Monitor plugin data export path
             "AutoTuneRPYRates": False,  # Enable auto-tune for RPY rates.
+            **CONSTRUCTION_CONFIG,
         }
         # NOTE!!! When adding a new config value above, add the same after read_config() to set
         # a default value or an error will occur reading the new value!
@@ -440,6 +464,8 @@ class EDAutopilot:
                 cnf['FleetCarrierMonitorCAPIDataPath'] = ""
             if 'AutoTuneRPYRates' not in cnf:
                 cnf['AutoTuneRPYRates'] = ""
+            for key, value in CONSTRUCTION_CONFIG.items():
+                cnf.setdefault(key, value)
             self.config = cnf
             logger.debug("read AP json:" + str(cnf))
         else:
@@ -872,11 +898,90 @@ class EDAutopilot:
         else:
             return False
 
+    def wait_for_compass(self, scr_reg) -> bool:
+        """ Look for the compass several times. Star glare on the cockpit may hide it, so roll the ship in between.
+        @return: True if the compass or target was found.
+        """
+        for attempt in range(4):
+            if attempt > 0:
+                self.ap_ckb('log', 'Unable to detect compass. Rolling to new position.')
+                self.ship_control.roll_clockwise_anticlockwise(90)
+            for _ in range(3):
+                if self.have_destination(scr_reg):
+                    return True
+                sleep(0.5)
+        return False
+
+    def _pulled_out(self) -> bool:
+        """ Is somebody pulling us out of supercruise, or have they done so? The status flag is only on for a few
+        seconds and is easily missed, but the journal remembers it. """
+        if not self.construction_assist_enabled or self._escaping:
+            return False
+        if self.status.get_flag(FlagsBeingInterdicted):
+            return True
+        return bool(self.jn.ship_state()['interdicted']) and not any(
+            self.status.get_flag(f) for f in (FlagsSupercruise, FlagsFsdJump, FlagsDocked, FlagsLanded))
+
+    def _escape_if_pulled_out(self) -> bool:
+        """ Get away from an attacker and back to supercruise.
+        @return: True if we were pulled out of supercruise and got away.
+        """
+        if not self._pulled_out():
+            return False
+        self._escaping = True
+        try:
+            self.ap_ckb('log+vce', 'Interdicted. Escaping.')
+            # Submit. The FSD then cools down much faster than after a lost fight.
+            for _ in range(60):
+                if not self.status.get_flag(FlagsSupercruise):
+                    break
+                self.set_throttle_0()
+                sleep(0.5)
+
+            self.set_throttle_100()
+            pressed = None  # When we turned on the FSD
+            for _ in range(180):
+                if self.status.get_flag(FlagsSupercruise):
+                    break
+                if not any(self.status.get_flag(f) for f in (
+                        FlagsFsdCooldown, FlagsFsdMassLocked, FlagsFsdCharging, FlagsFsdJump)):
+                    # The key is a toggle, so only press it again if it clearly did nothing
+                    if pressed is None or time.time() - pressed > 6:
+                        self.keys.send('Supercruise')
+                        pressed = time.time()
+                # In supercruise the same key turns on Supercruise Overcharge, so stop before we get there
+                if not self.status.get_flag(FlagsFsdJump):
+                    self.keys.send('UseBoostJuice')
+                sleep(1)
+            else:
+                raise Exception('Could not escape to supercruise')
+
+            # Overcharge throws us off course and burns the fuel. The status file may be late.
+            for _ in range(6):
+                sleep(0.5)
+                if self.status.get_flag2(Flags2FsdScoActive):
+                    self.keys.send('UseBoostJuice')
+                    sleep(2)
+
+            self.ap_ckb('log+vce', 'Escaped, continuing.')
+            self.jn.ship_state()['interdicted'] = False
+            # Both were turned off when we dropped
+            self.sca_requested_for = ''
+            self._charged_while_aligning = False
+            self.start_sco_monitoring()
+            self.set_throttle_50()
+            return True
+        finally:
+            self._escaping = False
+
     def interdiction_check(self) -> bool:
         """ Checks if we are being interdicted. This can occur in SC and maybe in system jump by Thargoids
         (needs to be verified). Returns False if not interdicted, True after interdiction is detected and we
         get away. Use return result to determine the next action (continue, or do something else).
         """
+        if self.construction_assist_enabled:
+            return self._escape_if_pulled_out()
+
         # Return if we are not being interdicted.
         if not self.status.get_flag(FlagsBeingInterdicted):
             return False
@@ -934,18 +1039,20 @@ class EDAutopilot:
         ml_res = self.mach_learn.model_predict(ModelType.Compass, full_compass_image2, '')
         if ml_res and len(ml_res) > 0:
             for ml in ml_res:
-                if ml.class_name == 'compass':
+                if ml.class_name == 'compass' and ml.match_pct > max_val:
                     max_val = ml.match_pct
                     compass_quad = ml.bounding_quad
                     # pt = [compass_quad.left, compass_quad.top]
-                if ml.class_name == 'navpoint':
+                if ml.class_name == 'navpoint' and ml.match_pct > n_max_val:
                     n_max_val = ml.match_pct
                     n_compass_quad = ml.bounding_quad
                     # n_pt = [n_compass_quad.left, n_compass_quad.top]
-                if ml.class_name == 'navpoint-behind':
+                if ml.class_name == 'navpoint-behind' and ml.match_pct > b_max_val:
                     b_max_val = ml.match_pct
                     b_compass_quad = ml.bounding_quad
                     # b_pt = [b_compass_quad.left, b_compass_quad.top]
+
+        self._compass_look = (full_compass_image2, ml_res)  # For save_doubtful_compass
 
         # Check compass
         if max_val == 0.0:
@@ -1126,11 +1233,11 @@ class EDAutopilot:
         ml_res = self.mach_learn.model_predict(ModelType.Target, target_image2, '')
         if ml_res and len(ml_res) > 0:
             for ml in ml_res:
-                if ml.class_name == 'target':
+                if ml.class_name == 'target' and ml.match_pct > max_val:
                     max_val = ml.match_pct
                     target_quad = ml.bounding_quad
                     pt = [target_quad.left, target_quad.top]
-                if ml.class_name == 'target-occluded':
+                if ml.class_name == 'target-occluded' and ml.match_pct > maxVal_occ:
                     maxVal_occ = ml.match_pct
                     target_occ_quad = ml.bounding_quad
                     pt_occ = [target_occ_quad.left, target_occ_quad.top]
@@ -1234,14 +1341,78 @@ class EDAutopilot:
 
         return result
 
+    def save_doubtful_compass(self, nav_off):
+        """ Save the last picture of the compass and what was found in it, up to 20 times, to improve the detection. """
+        if not self.construction_assist_enabled or self._doubtful_compasses >= 20:
+            return
+        self._doubtful_compasses += 1
+        try:
+            image, found = self._compass_look
+            logger.debug(f"Doubtful compass: pit {nav_off['pit']} yaw {nav_off['yaw']}, found " + ", ".join(
+                f"{m.class_name} {m.match_pct:.2f} at {m.bounding_quad.left:.0f},{m.bounding_quad.top:.0f}"
+                for m in found))
+            cv2.imwrite(f"{self.debug_image_folder}/{get_timestamped_filename('doubtful_compass', '', 'png')}", image)
+        except Exception as e:
+            logger.warning(f"Could not save the compass: {e}")
+
     def get_compass_target_offset(self) -> CompassTargetOffset | None:
         """
         Gets the Navigation and Target offsets and determines the best match between the two.
         @return: A TypedDict representing the compass and/or target information.
         """
+        if self._charged_while_aligning and self.status.get_flag(FlagsFsdJump):
+            raise JumpStarted()  # Nothing left to steer
+        self._escape_if_pulled_out()
+        off = self._read_compass_and_target()
+        # The compass turns cyan while the FSD charges, and then the hollow dot of a target behind us is hardly ever
+        # recognised. So do not charge before the target is ahead. compass_align() also charges before turning around.
+        if off and not off['tar_behind'] and abs(off['pit']) < 90 and abs(off['yaw']) < 90:
+            self._charge_while_turning()
+        return off
+
+    def _read_compass_and_target(self) -> CompassTargetOffset | None:
+        """ Gets the offset from the compass and the target, see get_compass_target_offset. """
+
         # Check Target and Compass
-        nav_off1 = self.get_nav_offset(self.scrReg)
-        tar_off1 = self.get_target_offset(self.scrReg)
+        max_err = 10.0  # In deg. They normally agree within a few degrees. More than this is a false detection.
+        for attempt in range(3):
+            nav_off1 = self.get_nav_offset(self.scrReg)
+            tar_off1 = self.get_target_offset(self.scrReg)
+            if not (nav_off1 and tar_off1):
+                break
+            if (abs(nav_off1['pit'] - tar_off1['pit']) <= max_err and
+                    abs(nav_off1['yaw'] - tar_off1['yaw']) <= max_err):
+                break
+            logger.debug(f"Compass and target disagree (try {attempt + 1}): compass p: {nav_off1['pit']} "
+                         f"y: {nav_off1['yaw']}, target p: {tar_off1['pit']} y: {tar_off1['yaw']}")
+            sleep(0.1)
+        else:
+            # Still disagree. Something else on screen looks like the target, so steer by the compass.
+            self.ap_ckb('log', 'Ignoring false target, using compass.')
+            tar_off1 = None
+
+        # This close to the target we should see it, so the dot may be a false detection
+        if (nav_off1 and not tar_off1 and nav_off1['z'] > 0 and
+                10 < max(abs(nav_off1['pit']), abs(nav_off1['yaw'])) < 30):
+            self.save_doubtful_compass(nav_off1)
+
+        # A dot in the middle of the compass is either dead ahead or directly behind, and the two are easily confused.
+        # If it was ahead we should see the target, so without one read it again and believe any 'behind'.
+        if (nav_off1 and not tar_off1 and nav_off1['z'] > 0 and
+                abs(nav_off1['pit']) <= max_err and abs(nav_off1['yaw']) <= max_err):
+            for _ in range(5):
+                sleep(0.1)
+                nav_off2 = self.get_nav_offset(self.scrReg)
+                if nav_off2 and nav_off2['z'] < 0:
+                    self.ap_ckb('log', 'Compass reads ahead and behind, target not visible. Using behind.')
+                    nav_off1 = nav_off2
+                    break
+                tar_off2 = self.get_target_offset(self.scrReg)
+                if (tar_off2 and abs(nav_off1['pit'] - tar_off2['pit']) <= max_err and
+                        abs(nav_off1['yaw'] - tar_off2['yaw']) <= max_err):
+                    tar_off1 = tar_off2
+                    break
+
         if nav_off1 and not tar_off1:
             # Compass detected and not target
             # Try to use the compass data if the target is not visible.
@@ -1466,7 +1637,9 @@ class EDAutopilot:
 
                 # if self.sc_disengage_label_up(scr_reg):
                 # If active, latch active flag and let it be reset when out of SC
-                if not self._sc_disengage_active:
+                # The ship's Supercruise Assist module drops by itself
+                if (not self._sc_disengage_active
+                        and not self.status.get_flag2(Flags2SupercruiseAssistActive)):
                     self._sc_disengage_active = self.sc_disengage_ocr(self.scrReg)
             # else:
             #     self._sc_disengage_active = False
@@ -1499,19 +1672,53 @@ class EDAutopilot:
         """ Request docking from Nav Panel. """
         self.nav_panel.request_docking()
 
+    def get_target_distance(self) -> float | None:
+        """ Read the distance to the target in km from the target panel at the bottom left of the cockpit. """
+        text = "".join(self.ocr.image_simple_ocr(get_centred_image(self.scr, 270, 790, 415, 860)) or [])
+        match = re.search(r'(?<![\d.,])(\d{1,3}[.,]\d{1,2})km?', text.replace(' ', ''), re.IGNORECASE)
+        return float(match[1].replace(',', '.')) if match else None
+
+    def wait_for_docking_range(self, fixed_wait: float, limit: float = 8.8, timeout: float = 40) -> bool:
+        """ Wait until the target is close enough to open the panel to request docking. The request is possible within
+        7.5 km. Opening the panel takes about 10 s, in which we get about 1.4 km closer.
+        @param fixed_wait: Time to wait if the distance cannot be read.
+        @return: True if the distance was read and is close enough.
+        """
+        start = time.time()
+        distance, close = None, 0
+        while time.time() - start < (fixed_wait if distance is None else timeout):
+            new = self.get_target_distance()
+            if new is not None:
+                distance = new
+                close = close + 1 if distance <= limit else 0
+                logger.debug(f"Distance to target: {distance} km")
+                if close >= 2:  # In case of a misread
+                    return True
+            sleep(0.2)
+        logger.debug(f"Not confirmed to be in docking range, last distance: {distance}")
+        return False
+
     def dock(self):
         """ Docking sequence.  Assumes in normal space, will get closer to the Station
         then zero the velocity and execute menu commands to request docking, when granted
         will wait a configurable time for dock.  Perform Refueling and Repair.
         """
-        # if not in normal space, give a few more sections as at times it will take a little bit
-        if self.jn.ship_state()['status'] != "in_space":
-            sleep(3)  # sleep a little longer
+        # The drop from supercruise can take a long time when the game or its servers are slow
+        for _ in range(120):
+            if self.jn.ship_state()['status'] == "in_space":
+                break
+            sleep(1)
 
         if self.jn.ship_state()['status'] != "in_space":
             logger.error('In dock(), after wait, but still not in_space')
 
-        sleep(5)  # wait 5 seconds to get to 7.5km to request docking
+        # Construction Assist boosts towards the station once. That covers most of the approach.
+        boost = self.construction_assist_enabled and self.jn.ship_state()['status'] == "in_space"
+        if boost:
+            self.ap_ckb('log', "Boosting towards the station")
+            self.keys.send('UseBoostJuice')
+        else:
+            sleep(5)  # wait 5 seconds to get to 7.5km to request docking
         self.set_throttle_50()
 
         if self.jn.ship_state()['status'] != "in_space":
@@ -1519,14 +1726,33 @@ class EDAutopilot:
             logger.error('In dock(), after long wait, but still not in_space')
             raise Exception('Docking failed (not in space)')
 
-        sleep(12)
+        wait = 10 if boost else 18  # Slow ships need this long to get in range
+        # We drop further away from a colonisation ship
+        if (self.jn.ship_state().get('SupercruiseDestinationDrop_type') or '').startswith('$EXT_PANEL_ColonisationShip'):
+            wait += 4 if boost else 6
+        in_range = False
+        if boost:
+            in_range = self.wait_for_docking_range(wait)
+        else:
+            sleep(wait)
         # At this point (of sleep()) we should be < 7.5km from the station.  Go 0 speed
         # if we get docking granted ED's docking computer will take over
-        self.set_throttle_0(repeat=2)
-        sleep(3)  # Wait for ship to come to stop
+        if not in_range:  # Otherwise keep closing in while the panel opens
+            self.set_throttle_0(repeat=2)
+            sleep(3)  # Wait for ship to come to stop
+        self.request_docking_and_wait(in_range)
+
+    def request_docking_and_wait(self, in_range: bool = False, retries: int = 2):
+        """ Request docking and wait until the docking computer has docked.
+        @param in_range: We are still flying towards the station.
+        @param retries: How often to ask again if the station cancels the docking. Construction Assist only.
+        """
         self.ap_ckb('log+vce', "Initiating Docking Procedure")
         # Request docking through Nav panel.
+        self.jn.ship_state()['no_dock_reason'] = None  # Forget any earlier denial
         self.request_docking()
+        if in_range:
+            self.set_throttle_0()  # The docking computer takes over at zero throttle
         sleep(1)
 
         tries = self.config['DockingRetries']
@@ -1539,6 +1765,8 @@ class EDAutopilot:
                     self.set_throttle_50()
                     sleep(5)
                     self.set_throttle_0(repeat=2)
+                    # Only move closer again if we are denied again, not if the next request does not register
+                    self.jn.ship_state()['no_dock_reason'] = None
                 sleep(3)  # Wait for ship to come to stop
                 # Request docking through Nav panel.
                 self.request_docking()
@@ -1563,22 +1791,40 @@ class EDAutopilot:
             for i in range(self.config['WaitForAutoDockTimer']):
                 sleep(1)
                 if self.jn.ship_state()['status'] == "in_station":
-                    # go to top item, select (which should be refuel)
-                    self.keys.send('UI_Up', hold=3)
-                    self.keys.send('UI_Select')  # Refuel
-                    sleep(0.5)
-                    self.keys.send('UI_Right')  # Repair
-                    self.keys.send('UI_Select')
-                    sleep(0.5)
-                    self.keys.send('UI_Right')  # Ammo
-                    self.keys.send('UI_Select')
-                    sleep(0.5)
-                    self.keys.send("UI_Left", repeat=2)  # back to fuel
+                    self.refuel_repair_rearm()
+                    return
+                if (self.construction_assist_enabled and retries > 0
+                        and self.jn.ship_state()['status'] == 'in_space'):
+                    self.ap_ckb('log+vce', "The station cancelled the docking, asking again")
+                    self.set_throttle_0()
+                    sleep(3)  # Wait for the ship to come to a stop
+                    # The arms of a Dodec station can push us out of range and turn us away from the station
+                    if not self.compass_align(self.scrReg):
+                        raise Exception('Docking failed (Cannot find the station again)')
+                    self.set_throttle_50()
+                    self.wait_for_docking_range(3, limit=7.2)
+                    self.set_throttle_0()
+                    sleep(3)
+                    self.request_docking_and_wait(retries=retries - 1)
                     return
 
             self.ap_ckb('log', 'Auto dock timer timed out.')
             logger.warning('Auto dock timer timed out. Aborting Docking.')
             raise Exception('Docking failed (Auto dock timer timed out)')
+
+    def refuel_repair_rearm(self):
+        """ Use the buttons on the station screen that is shown after docking. """
+        # go to top item, select (which should be refuel)
+        self.keys.send('UI_Up', hold=3)
+        self.keys.send('UI_Select')  # Refuel
+        sleep(0.5)
+        self.keys.send('UI_Right')  # Repair
+        self.keys.send('UI_Select')
+        sleep(0.5)
+        self.keys.send('UI_Right')  # Ammo
+        self.keys.send('UI_Select')
+        sleep(0.5)
+        self.keys.send("UI_Left", repeat=2)  # back to fuel
 
     def is_sun_dead_ahead(self, scr_reg):
         return scr_reg.sun_percent(scr_reg.screen) > 5
@@ -1630,6 +1876,54 @@ class EDAutopilot:
             sleep(-1.0 * self.sunpitchuptime)
             self.keys.send('PitchDownButton', state=0)
 
+    @staticmethod
+    def _is_far_sideways(off) -> bool:
+        """ Would pitching leave more than about 37 deg to yaw? Most ships yaw slowly, so it is faster to roll first. """
+        yaw, pit = radians(off['yaw']), radians(off['pit'])
+        # The direction to the target is (x, y, z) with x / z = tan(yaw) and y / z = tan(pitch)
+        x, y, z = abs(math.sin(yaw) * math.cos(pit)), abs(math.sin(pit) * math.cos(yaw)), abs(math.cos(yaw) * math.cos(pit))
+        length = math.sqrt(x * x + y * y + z * z)
+        return length > 0.001 and x / length > 0.6
+
+    def look_for_target(self) -> CompassTargetOffset | None:
+        """ Read the compass. A single look may fail, so look up to three times. """
+        for attempt in range(3):
+            if attempt > 0:
+                sleep(0.3)
+            off = self.get_compass_target_offset()
+            if off is not None:
+                return off
+        return None
+
+    def _turn_to_target(self, axis: str, off: CompassTargetOffset) -> CompassTargetOffset | None:
+        """ Turn by the offset of one axis ('roll', 'pit' or 'yaw') and return the new offset.
+
+        The compass sometimes shows a target behind us as ahead. Turning towards a target that is ahead makes the
+        offset smaller. If the offset grows on the same side instead, then the target is behind us.
+        """
+        turn = {'roll': self.ship_control.roll_clockwise_anticlockwise, 'pit': self.ship_control.pitch_up_down,
+                'yaw': self.ship_control.yaw_right_left}[axis]
+        before = off[axis]
+        if axis == 'pit' and abs(before) > 90:
+            self._charge_while_turning()  # After this turn the target is ahead
+        new = turn(before, auto_tune=self.auto_tune_rpy, cur_deg=before)
+        if new is None:
+            new = self.look_for_target()
+        if axis != 'roll':
+            self._check_planet_ahead(new)
+        if new is None or axis == 'roll' or new['used_tar']:
+            return new
+
+        after = new[axis]
+        if 5 <= abs(before) < 90 and abs(after) < 90 and before * after > 0 and abs(after) > 1.4 * abs(before):
+            self.ap_ckb('log', 'Turning increased the offset, so the target is behind.')
+            logger.debug(f"Offset {axis} went from {before} to {after}")
+            new = copy(new)
+            for key in ('pit', 'yaw'):
+                new[key] = round(math.copysign(180, new[key]) - new[key], 2)
+            new['tar_behind'] = True
+        return new
+
     def compass_align(self, scr_reg) -> bool:
         """ Use the compass to find the nav point position when in SC or in space.  Will then perform rotation and
         pitching to put the nav point in the middle of the compass, i.e. target right in front of us.
@@ -1644,7 +1938,7 @@ class EDAutopilot:
         # try multiple times to get aligned.  If the sun is shining on console, this it will be hard to match
         # the vehicle should be positioned with the sun below us via the sun_avoid() routine after a jump
         for ii in range(self.config['NavAlignTries']):
-            off = self.get_compass_target_offset()
+            off = self.look_for_target()
             if off is None:
                 self.ap_ckb('log', 'Unable to detect compass. Rolling to new position.')
                 # Try rolling if star glare is obscuring the compass
@@ -1668,7 +1962,7 @@ class EDAutopilot:
             if ((((-180 + close) < off['yaw'] < (0 - close)) or
                  ((0 + close) < off['yaw'] < (180 - close))) and
                     (((-180 + close) < off['pit'] < (0 - close)) or
-                     ((0 + close) < off['pit'] < (180 - close)))):
+                     ((0 + close) < off['pit'] < (180 - close)))) or self._is_far_sideways(off):
 
                 # Increase the closeness as we are using the compass only
                 close = 8.0  # in degrees
@@ -1676,8 +1970,7 @@ class EDAutopilot:
                 for i in range(20):
                     # Calc roll time based on nav point location
                     if off is None:
-                        self.ap_ckb('log', 'Unable to detect compass.')
-                        continue
+                        break  # Start again with a new look
                     if abs(off['roll']) > close and (180 - abs(off['roll']) > close):
                         # Clear the overlays before moving
                         if self.debug_overlay:
@@ -1688,7 +1981,7 @@ class EDAutopilot:
                             self.overlay.overlay_remove_floating_text('compass_rpy')
                             self.overlay.overlay_paint()
 
-                        off = self.ship_control.roll_clockwise_anticlockwise(off['roll'], auto_tune=self.auto_tune_rpy, cur_deg=off['roll'])
+                        off = self._turn_to_target('roll', off)
                     else:
                         break
 
@@ -1698,8 +1991,7 @@ class EDAutopilot:
             for i in range(20):
                 # Calc pitch time based on nav point location
                 if off is None:
-                    self.ap_ckb('log', 'Unable to detect compass.')
-                    continue
+                    break  # Start again with a new look
                 if abs(off['pit']) > close:
                     # Clear the overlays before moving
                     if self.debug_overlay:
@@ -1710,15 +2002,14 @@ class EDAutopilot:
                         self.overlay.overlay_remove_floating_text('compass_rpy')
                         self.overlay.overlay_paint()
 
-                    off = self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'])
+                    off = self._turn_to_target('pit', off)
                 else:
                     break
 
             for i in range(20):
                 # Calc yaw time based on nav point location
                 if off is None:
-                    self.ap_ckb('log', 'Unable to detect compass.')
-                    continue
+                    break  # Start again with a new look
                 if abs(off['yaw']) > close:
                     # Clear the overlays before moving
                     if self.debug_overlay:
@@ -1729,13 +2020,20 @@ class EDAutopilot:
                         self.overlay.overlay_remove_floating_text('compass_rpy')
                         self.overlay.overlay_paint()
 
-                    off = self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'])
+                    # Most ships pitch faster than they yaw, so turn around with pitch
+                    off = self._turn_to_target('pit' if abs(off['pit']) > 90 else 'yaw', off)
                 else:
                     break
 
             sleep(.1)
             if off is not None:
                 logger.debug(f"Compass position: yaw: {str(off['yaw'])} pit: {str(off['pit'])}")
+
+        # The last turn may have done it
+        off = self.look_for_target()
+        if off is not None and abs(off['yaw']) < 3.0 and abs(off['pit']) < 3.0:
+            self.ap_ckb('log', 'Compass Align complete')
+            return True
 
         # Not aligned
         self.ap_ckb('log+vce', 'Compass Align failed - exhausted all retries')
@@ -1756,8 +2054,110 @@ class EDAutopilot:
             return True
         return False
 
+    def mnvr_to_target_charging(self, scr_reg):
+        """ Maneuver to Target with the FSD charging meanwhile. It only needs to be aligned when the jump starts. """
+        self._charge_while_aligning = True
+        self._charge_started = 0.0
+        self._charged_while_aligning = False
+        try:
+            self.mnvr_to_target(scr_reg)
+        except JumpStarted:
+            logger.debug('Jump started while aligning')
+        except Exception:
+            # Aligning can also fail because the jump started
+            if not (self._charged_while_aligning and self.status.get_flag(FlagsFsdJump)):
+                raise
+            logger.debug('Jump started while aligning')
+        finally:
+            self._charge_while_aligning = False
+            self._charged_while_aligning = False
+
+    def _charge_while_turning(self):
+        if self._charge_while_aligning:
+            self._charge_fsd()
+
+    def _charge_fsd(self):
+        """ Start charging for the jump, once per alignment. The key is a toggle, so never press it while charging.
+        Does nothing while the FSD is cooling down or still busy with the last jump. """
+        if self._charged_while_aligning or any(self.status.get_flag(f) for f in (
+                FlagsFsdCharging, FlagsFsdJump, FlagsFsdCooldown, FlagsFsdMassLocked)):
+            return
+        self._charged_while_aligning = True
+        self._charge_started = time.time()
+        self.ap_ckb('log', 'Charging the FSD while aligning')
+        self.keys.send('HyperSuperCombination')
+        if not self.status.wait_for_flag_on(FlagsFsdCharging, 5):
+            logger.warning('FSD is not charging yet.')  # jump() tries again
+
+    def _fresh_position(self, timeout: float = 3) -> dict | None:
+        """ Wait for the next position in the status file. None if we are not in supercruise near a planet. """
+        last, end = None, time.time() + timeout
+        while self.status.get_flag(FlagsHasLatLong) and self.status.get_flag(FlagsSupercruise):
+            data = self.status.get_cleaned_data() or {}
+            if any(data.get(key) is None for key in ('Latitude', 'Longitude', 'Altitude', 'PlanetRadius')):
+                return None
+            pos = {key: data[key] for key in ('Latitude', 'Longitude', 'Altitude', 'PlanetRadius', 'timestamp')}
+            last = last or pos
+            if pos['timestamp'] != last['timestamp']:
+                return pos
+            if time.time() > end:
+                return None
+            sleep(0.2)
+        return None
+
+    def _planet_ahead(self) -> tuple[bool, float]:
+        """ Will we hit the planet if we fly straight on? Needs two positions, so this takes about 2 s near a planet.
+        @return: Whether we will hit it, and the seconds until we reach the ground at this speed. """
+        a = self._fresh_position()
+        b = self._fresh_position() if a else None
+        if not b:
+            return False, math.inf
+
+        def xyz(pos):
+            lat, lon = radians(pos['Latitude']), radians(pos['Longitude'])
+            r = pos['PlanetRadius'] + pos['Altitude']
+            return r * math.cos(lat) * math.cos(lon), r * math.cos(lat) * math.sin(lon), r * math.sin(lat)
+
+        p, q = xyz(a), xyz(b)
+        length = math.dist(p, q)
+        if length < 50:
+            return False, math.inf
+        # How far we still fly until we are closest to the centre of the planet, and how close that is
+        to_closest = -sum(y * (y - x) for x, y in zip(p, q)) / length
+        closest = math.sqrt(max(0.0, sum(y * y for y in q) - to_closest ** 2))
+        hit = to_closest > 0 and closest < b['PlanetRadius'] * 1.02
+        secs = max(1.0, (b['timestamp'] - a['timestamp']).total_seconds())
+        sinking = (a['Altitude'] - b['Altitude']) / secs
+        return hit, b['Altitude'] / sinking if sinking > 0 else math.inf
+
+    def _check_planet_ahead(self, off: CompassTargetOffset | None = None, aligned: bool = False):
+        """ Raise PlanetAhead if a planet is between us and the target. While we are still turning, a planet ahead does
+        not matter, unless we are about to reach it. """
+        if not self._avoid_planets or not self.status.get_flag(FlagsHasLatLong):
+            return
+        hit, secs = self._planet_ahead()
+        aligned = aligned or (off is not None and abs(off['pit']) < 15 and abs(off['yaw']) < 15)
+        if hit and (aligned or secs < 20):
+            logger.debug(f'Planet ahead, {secs:.0f} s to the ground, aligned: {aligned}')
+            raise PlanetAhead()
+
     def mnvr_to_target(self, scr_reg):
-        """ Maneuver to Target using compass then target before performing a jump."""
+        """ Maneuver to Target using compass then target before performing a jump. With Construction Assist, fly around
+        a planet that is in the way. """
+        self._avoid_planets = self.construction_assist_enabled
+        try:
+            for _ in range(5):
+                try:
+                    return self._mnvr_to_target(scr_reg)
+                except PlanetAhead:
+                    self.ap_ckb('log+vce', 'A planet is in the way. Flying around it.')
+                    self._turn_away_from_planet()
+        finally:
+            self._avoid_planets = False
+        self.set_throttle_0()
+        raise Exception('A planet is in the way')
+
+    def _mnvr_to_target(self, scr_reg):
         logger.debug('mnvr_to_target entered')
 
         if not self._is_in_supercruise_or_space():
@@ -1773,9 +2173,17 @@ class EDAutopilot:
 
         self.set_throttle_50()
         res = self.compass_align(scr_reg)
+        self._check_planet_ahead(aligned=res)  # Before we go to full throttle
         # Quick calibrate the compass
         # if res:
         #     self.quick_calibrate_compass()
+
+        if res and self._charged_while_aligning and time.time() - self._charge_started > 14:
+            # The FSD is charged, and the compass is usually accurate enough for the jump to start without fine
+            # corrections. All it needs is full throttle.
+            self.set_throttle_100()
+            if self.status.wait_for_flag_on(FlagsFsdJump, 3):
+                raise JumpStarted()
 
         self.ap_ckb('log+vce', 'Target Align')
         for i in range(5):
@@ -1786,6 +2194,7 @@ class EDAutopilot:
                 self.compass_align(scr_reg)  # Compass Align
 
             elif align_res == ScTargetAlignReturn.Found:
+                self._check_planet_ahead(aligned=True)
                 self.set_throttle_100()
                 return
 
@@ -1922,7 +2331,7 @@ class EDAutopilot:
             #     off = nav_off2
             #     self.ap_ckb('log', 'Using Compass for Target Align')
                 # Check if Target is now behind us
-                if tar_off2['tar_behind'] < 0:
+                if tar_off2['tar_behind']:
                     self.ap_ckb('log', 'Target is behind us')
                     return ScTargetAlignReturn.Lost
 
@@ -2065,6 +2474,52 @@ class EDAutopilot:
         logger.debug('position=complete')
         return True
 
+    def _wait_for_jump(self, timeout: float) -> bool:
+        """ Wait until the jump starts. With Construction Assist, give up early if it is blocked, as we may be flying
+        towards the planet that blocks it. """
+        if not self.construction_assist_enabled:
+            return self.status.wait_for_flag_on(FlagsFsdJump, timeout)
+
+        not_charging = 0
+        for _ in range(int(timeout * 5)):
+            if self.status.get_flag(FlagsFsdJump):
+                return True
+            if self.status.get_flag(FlagsHasLatLong):
+                logger.debug('Near a planet while waiting for the jump')
+                return False
+            # The charging flag may go off shortly before the jump flag comes on
+            not_charging = 0 if self.status.get_flag(FlagsFsdCharging) else not_charging + 1
+            if not_charging > 10:
+                logger.debug('FSD stopped charging')
+                return False
+            sleep(0.2)
+        return False
+
+    def fly_around_planet(self, scr_reg):
+        """ A planet between us and the target blocks the jump. Turn away from it, fly on and line up again. """
+        self.ap_ckb('log+vce', 'The jump is blocked, probably by a planet. Flying around it.')
+        self._turn_away_from_planet()
+        self.mnvr_to_target(scr_reg)
+
+    def _turn_away_from_planet(self):
+        """ Turn away from the planet ahead of us and fly on, until we are no longer near it. """
+        in_supercruise = self.status.get_flag(FlagsSupercruise)
+        self.set_throttle_50()
+        self.ship_control.pitch_up_down(110)  # The planet is ahead, so this takes us past and away from it
+        for _ in range(3):  # If we were upside down, we still sink towards it
+            if self._planet_ahead()[1] == math.inf:
+                break
+            self.ship_control.pitch_up_down(60)
+        in_supercruise = in_supercruise and self.status.get_flag(FlagsSupercruise)
+        if not in_supercruise:
+            # We came too close and were dropped
+            self.status.wait_for_flag_off(FlagsFsdCooldown, 60)
+            self.sc_engage(True)
+            self.stop_sco_monitoring()  # As in jump()
+        self.set_throttle_100()
+        self.status.wait_for_flag_off(FlagsHasLatLong, 60)
+        sleep(20)
+
     def jump(self, scr_reg):
         """ jump() happens after we are aligned to Target
         TODO: nees to check for Thargoid interdiction and their wave that would shut us down,
@@ -2083,24 +2538,31 @@ class EDAutopilot:
         for i in range(jump_tries):
 
             logger.debug('jump= try:'+str(i))
-            if not self._is_in_supercruise_or_space():
-                logger.error('Not ready to FSD jump. jump=err1')
-                raise Exception('not ready to jump')
-            sleep(0.5)
-            logger.debug('jump= start fsd')
+            # We may be charging or jumping already. The key is a toggle, pressing it again would cancel the jump.
+            if not self.status.get_flag(FlagsFsdCharging) and not self.status.get_flag(FlagsFsdJump):
+                if not self._is_in_supercruise_or_space():
+                    logger.error('Not ready to FSD jump. jump=err1')
+                    raise Exception('not ready to jump')
+                sleep(0.5)
+                logger.debug('jump= start fsd')
 
-            # Initiate FSD Jump
-            self.keys.send('HyperSuperCombination')
+                # Initiate FSD Jump
+                self.keys.send('HyperSuperCombination')
 
-            res = self.status.wait_for_flag_on(FlagsFsdCharging, 5)
-            if not res:
-                logger.error('FSD failed to charge.')
-                continue
+                res = self.status.wait_for_flag_on(FlagsFsdCharging, 5)
+                if not res:
+                    logger.error('FSD failed to charge.')
+                    if self.construction_assist_enabled and i < jump_tries - 1:
+                        self.fly_around_planet(scr_reg)
+                    continue
 
-            res = self.status.wait_for_flag_on(FlagsFsdJump, 30)
+            res = self._wait_for_jump(30)
             if not res:
                 logger.warning('FSD failure to start jump timeout.')
-                self.mnvr_to_target(scr_reg)  # attempt realign to target
+                if not self.construction_assist_enabled:
+                    self.mnvr_to_target(scr_reg)  # attempt realign to target
+                elif i < jump_tries - 1:
+                    self.fly_around_planet(scr_reg)
                 continue
 
             logger.debug('jump= in jump')
@@ -2123,6 +2585,7 @@ class EDAutopilot:
             return True
 
         logger.error(f'FSD Jump failed {jump_tries} times. jump=err2')
+        self.set_throttle_0()  # Do not fly on into whatever blocks the jump
         raise Exception("FSD Jump failure")
 
         # a set of convience routes to pitch, rotate by specified degress
@@ -2472,7 +2935,7 @@ class EDAutopilot:
             sleep(1)
 
         # Wait for supercruise
-        self.status.wait_for_flag_on(FlagsSupercruise, timeout=30)
+        self.status.wait_for_flag_on(FlagsSupercruise, timeout=120)  # Slow when the servers are slow
 
         # Revert to 50%
         self.set_throttle_50()
@@ -2519,8 +2982,9 @@ class EDAutopilot:
 
         return True
 
-    def supercruise_to_station(self, scr_reg, station_name: str) -> bool:
+    def supercruise_to_station(self, scr_reg, station_name: str, do_docking: bool = True) -> bool:
         """ Supercruise to the specified target, which may be a station, FC, body, signal source, etc.
+        @param do_docking: Dock there, or just stop after dropping from supercruise.
         Returns True if we travel successfully travel there, else False. """
         # If waypoint file has a Station Name associated then attempt targeting it
         self.update_ap_status(f"Targeting Station: {station_name}")
@@ -2537,10 +3001,10 @@ class EDAutopilot:
 
         # Successful targeting of Station, lets go to it
         sleep(3)  # Wait for compass to stop flashing blue!
-        if self.have_destination(scr_reg):
+        if self.wait_for_compass(scr_reg):
             self.ap_ckb('log', " - Station: " + station_name)
             self.update_ap_status(f"SC to Station: {station_name}")
-            self.sc_assist(scr_reg)
+            self.sc_assist(scr_reg, do_docking)
         else:
             self.ap_ckb('log', f" - Could not target station: {station_name}")
             return False
@@ -2584,7 +3048,10 @@ class EDAutopilot:
             if self.jn.ship_state()['status'] == 'in_space' or self.jn.ship_state()['status'] == 'in_supercruise':
                 self.update_ap_status("Align")
 
-                self.mnvr_to_target(scr_reg)
+                if self.construction_assist_enabled:
+                    self.mnvr_to_target_charging(scr_reg)
+                else:
+                    self.mnvr_to_target(scr_reg)
 
                 self.update_ap_status("Jump")
 
@@ -2650,6 +3117,46 @@ class EDAutopilot:
             sleep(1)
             return FSDAssistReturn.Partial
 
+    def target_with_supercruise_assist(self, name: str) -> bool:
+        """ Turn on the ship's Supercruise Assist module for a destination, which also locks it as the target.
+        The module waits until we are aligned. Clear 'sca_requested_for' at the end of the trip.
+        @return: True if the button was pressed.
+        """
+        if not self.jn.ship_state()['has_supercruise_assist'] or not self.status.get_flag(FlagsSupercruise):
+            return False
+        if self.status.get_flag2(Flags2SupercruiseAssistActive):
+            current = (self.status.get_cleaned_data() or {}).get('Destination_Name') or ''
+            if display_name(current).upper() == name.upper():
+                return True  # Already flying there. The button would turn it off.
+        self.ap_ckb('log', "Targeting with the ship's Supercruise Assist")
+        if not self.nav_panel.engage_supercruise_assist(name):
+            return False
+        self.sca_requested_for = name
+        return True
+
+    def engage_supercruise_assist_module(self) -> bool:
+        """ Turn on the ship's Supercruise Assist module for the current target. We must be aligned to the target.
+        @return: True if the module is flying the ship.
+        """
+        if not self.jn.ship_state()['has_supercruise_assist'] or not self.status.get_flag(FlagsSupercruise):
+            return False
+        if self.status.get_flag2(Flags2SupercruiseAssistActive):
+            return True
+
+        name = display_name((self.status.get_cleaned_data() or {}).get('Destination_Name') or '')
+        if not name:
+            return False
+
+        requested = self.sca_requested_for.upper() == name.upper()
+        if not requested:
+            self.ap_ckb('log', "Turning on the ship's Supercruise Assist")
+        if requested or self.nav_panel.engage_supercruise_assist(name):
+            self.set_throttle_50()  # It needs the throttle in the blue zone
+            if self.status.wait_for_flag2_on(Flags2SupercruiseAssistActive, 5):
+                return True
+        self.ap_ckb('log', "The ship's Supercruise Assist is not active yet, continuing to steer")
+        return False
+
     def sc_assist(self, scr_reg, do_docking=True):
         """ Supercruise Assist loop to travel to target in system and perform autodock.
         """
@@ -2660,7 +3167,7 @@ class EDAutopilot:
 
         align_failed = False
         # see if we have a compass up, if so then we have a target
-        if not self.have_destination(scr_reg):
+        if not self.wait_for_compass(scr_reg):
             self.ap_ckb('log', "Quiting SC Assist - Compass not found. Rotate ship and try again.")
             logger.debug("Quiting sc_assist - compass not found")
             return
@@ -2679,17 +3186,55 @@ class EDAutopilot:
 
         # Ensure we are 50%, don't want the loop of shame
         # Align Nav to target
-        self.set_throttle_50()
+        if self.sca_requested_for:
+            # The module is on and waits for us to point at the target, so do not fly away from it while turning.
+            # It needs the throttle in the blue zone to take over, which is set below.
+            self.set_throttle_0()
+        else:
+            self.set_throttle_50()
         res = self.compass_align(scr_reg)  # Compass Align
 
         self.ap_ckb('log+vce', 'Target Align')
         self.set_throttle_50()
-        align_res = self.sc_target_align(scr_reg)
+        if self.status.get_flag2(Flags2SupercruiseAssistActive):
+            align_res = ScTargetAlignReturn.Found  # The module is already flying
+        else:
+            align_res = self.sc_target_align(scr_reg)
+
+        # Let the ship's module fly if it has one. If that fails, we keep steering.
+        if align_res == ScTargetAlignReturn.Found:
+            self.engage_supercruise_assist_module()
 
         # Loop forever keeping tight align to target, until we get SC Disengage popup
+        sca_active = False  # Is the ship's own Supercruise Assist module flying?
         while True:
             sleep(0.05)
-            if (self.jn.ship_state()['status'] == 'in_supercruise' or self.status.get_flag(FlagsSupercruise) or
+            if self.construction_assist_enabled and self.interdiction_check():
+                # The module was turned off when we dropped, so line up and turn it on again
+                sca_active = False
+                self.compass_align(scr_reg)
+                if self.sc_target_align(scr_reg) == ScTargetAlignReturn.Found:
+                    self.engage_supercruise_assist_module()
+                continue
+            if self.status.get_flag2(Flags2SupercruiseAssistActive) and not self._sc_disengage_active:
+                # The module steers, controls the speed and drops at the target, so do not touch the controls
+                if not sca_active:
+                    sca_active = True
+                    self.ap_ckb('log+vce', "Ship's Supercruise Assist is flying")
+                sleep(0.5)
+            elif (sca_active and not self._sc_disengage_active and not self.status.get_flag(FlagsSupercruise)
+                    and not self.status.get_flag(FlagsBeingInterdicted)):
+                # The module has dropped us. The journal names the target, unless something else pulled us out.
+                self.stop_sco_monitoring()
+                for _ in range(10):
+                    if self.jn.ship_state()['SupercruiseDestinationDrop_type'] is not None:
+                        break
+                    sleep(0.5)
+                else:
+                    align_failed = True
+                logger.debug(f"Dropped by Supercruise Assist module, at target: {not align_failed}")
+                break
+            elif (self.jn.ship_state()['status'] == 'in_supercruise' or self.status.get_flag(FlagsSupercruise) or
                     self._sc_disengage_active):
                 # Align and stay on target. If false is returned, we have lost the target behind us.
                 # self.set_speed_50()
@@ -2912,6 +3457,13 @@ class EDAutopilot:
         self._single_waypoint_system = system
         self._single_waypoint_station = station
         self.single_waypoint_enabled = enable
+
+    def set_construction_assist(self, market_id=None, enable=True):
+        if not enable and self.construction_assist_enabled:
+            if self.ap_thread is not None and self.ap_thread.is_alive():
+                self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
+        self._construction_market_id = market_id
+        self.construction_assist_enabled = enable
 
     def set_cv_view(self, enable=True, x=0, y=0):
         self.cv_view = enable
@@ -3153,6 +3705,29 @@ class EDAutopilot:
                 self.stop_sco_monitoring()
                 self.single_waypoint_enabled = False
                 self.ap_ckb('single_waypoint_stop')
+                self.update_overlay()
+
+            elif self.construction_assist_enabled:
+                logger.debug("Running construction_assist")
+                set_focus_elite_window()
+                self.update_overlay()
+                self.jump_cnt = 0
+                self.refuel_cnt = 0
+                self.total_dist_jumped = 0
+                self.total_jumps = 0
+                try:
+                    self.construction.run(self._construction_market_id)
+                except EDAP_Interrupt:
+                    logger.debug("Stopping Construction Assist")
+                    self.keys.release_all_keys()
+                except Exception as e:
+                    print("Trapped generic:" + str(e))
+                    logger.exception("Construction Assist trapped generic")
+                    self.ap_ckb('log+vce', f"Construction Assist stopped. {e}")
+
+                self.stop_sco_monitoring()
+                self.construction_assist_enabled = False
+                self.ap_ckb('construction_stop')
                 self.update_overlay()
 
             # Check once EDAPGUI loaded to prevent errors logging to the listbox before loaded

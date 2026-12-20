@@ -32,6 +32,11 @@ Author: sumzer0@yahoo.com
 elite_dangerous_window = "Elite - Dangerous (CLIENT)"
 
 
+def elite_window_has_focus() -> bool:
+    """ Is ED the active window, so that it receives the keystrokes? """
+    return win32gui.GetWindowText(win32gui.GetForegroundWindow()) == "Elite - Dangerous (CLIENT)"
+
+
 def set_focus_elite_window():
     """ set focus to the ED window, if ED does not have focus then the keystrokes will go to the window
     that does have focus. """

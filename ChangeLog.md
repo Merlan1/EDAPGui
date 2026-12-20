@@ -1,3 +1,6 @@
+# Unreleased
+- Added Construction Assist to the Colonization tab. Finds markets and hauls commodities to an orbital construction site.
+
 # 6/13/2026 v1.9.3
 - Removed duplicate save all settings buttons.
 - Removed test rpy buttons.

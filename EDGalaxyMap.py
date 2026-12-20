@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+from difflib import SequenceMatcher
 
-from EDAP_data import GuiFocusGalaxyMap
-from Screen_Regions import Quad, load_calibrated_regions
+from EDAP_data import GuiFocusGalaxyMap, GuiFocusNoFocus
+from Screen_Regions import Quad, get_centred_image, load_calibrated_regions
 from StatusParser import StatusParser
 from time import sleep
 from EDlogger import logger
@@ -73,6 +74,64 @@ class EDGalaxyMap:
             return True
 
         return False
+
+    def read_map_text(self, left: int, top: int, right: int, bottom: int) -> str:
+        """ Read text from the map.
+        The position is in pixels at 1920x1080. The game keeps that shape in the middle of wider or taller screens. """
+        image = get_centred_image(self.ap.scr, left, top, right, bottom)
+        return "".join(self.ocr.image_simple_ocr(image) or []).upper().replace(' ', '')
+
+    def is_mission_list(self) -> bool:
+        """ Is the list 'My Active Missions' open? """
+        text = self.read_map_text(145, 182, 420, 216)
+        logger.debug(f"Galaxy Map list heading reads '{text}'")
+        return 'MISSION' in text
+
+    def is_first_mission_in(self, system: str) -> bool:
+        """ Is the first mission in the list for this system? """
+        text = self.read_map_text(150, 322, 465, 348)
+        logger.debug(f"First mission is in '{text}'")
+        return SequenceMatcher(None, system.upper().replace(' ', ''), text).ratio() >= 0.8
+
+    def set_gal_map_destination_mission(self, ap, system: str) -> bool:
+        """ Plot the route to the first active mission, which needs no typing.
+        @param system: The system that the mission must be in.
+        @return: True if the route leads to the system. The map is closed in any case.
+        """
+        if not self.is_odyssey or not self.goto_galaxy_map():
+            return False
+
+        def has_route() -> bool:
+            return ap.nav_route.get_last_system().upper() == system.upper()
+
+        plotted = has_route()
+        if not plotted:
+            ap.keys.send('UI_Left')  # Go to BOOKMARKS
+            sleep(.5)
+            ap.keys.send('UI_Down', repeat=3)  # Go to MY ACTIVE MISSIONS
+            sleep(.25)
+            ap.keys.send('UI_Select')
+            sleep(.5)
+            if self.is_mission_list():
+                ap.keys.send('UI_Right')  # Go to the first mission
+                sleep(.5)
+                if self.is_first_mission_in(system):
+                    for hold in (1.5, 3.0):
+                        ap.keys.send('UI_Select', hold=hold)
+                        for _ in range(12):
+                            plotted = has_route()
+                            if plotted:
+                                break
+                            sleep(.25)
+                        if plotted:
+                            break
+
+        # Close Galaxy map
+        ap.keys.send('GalaxyMapOpen')
+        sleep(0.5)
+        if not plotted:
+            self.status_parser.wait_for_gui_focus(GuiFocusNoFocus, timeout=5)
+        return plotted
 
     def set_gal_map_destination_text(self, ap, target_name, target_select_cb=None) -> bool:
         """ Call either the Odyssey or Horizons version of the Galactic Map sequence. """

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from copy import copy
+import time
 from time import sleep
 
 import cv2
@@ -107,8 +108,8 @@ def rects_to_quadrilateral(rect_tlbr: Quad, rect_bltr: Quad) -> Quad:
 
 class EDNavigationPanel:
     """ The Navigation (Left hand) Ship Status Panel. """
-
     def __init__(self, ed_ap, screen, keys, cb):
+        self.popup_text = ''  # Last text read from the destination popup
         self.ap = ed_ap
         self.ocr = ed_ap.ocr
         self.screen = screen
@@ -129,6 +130,8 @@ class EDNavigationPanel:
                     }
         self.sub_reg = {'tab_bar': {'rect': [0.0, 0.0, 1.0, 0.08]},
                         'location_panel': {'rect': [0.2218, 0.3, 0.8, 1.0]},
+                        # Name of the highlighted button, above the buttons of the destination popup
+                        'popup_button_name': {'rect': [0.15, 0.68, 0.6, 0.82]},
                         'nav_pnl_tab': {'rect': [0.0, 0.0, 0.23, 0.7]},
                         'nav_pnl_location': {'rect': [0.0, 0.0, 1.0, 0.08]},
                         }
@@ -411,6 +414,46 @@ class EDNavigationPanel:
         self.hide_panel()
         return found
 
+    def is_popup_button(self, name: str) -> bool:
+        """ Is the named button highlighted in the destination popup? """
+        panel = self.capture_panel_straightened()
+        if panel is None:
+            return False
+        image = crop_image_by_pct(panel, Quad.from_rect(self.sub_reg['popup_button_name']['rect']))
+        text = str(self.ocr.image_simple_ocr(image)).upper().replace(' ', '')
+        logger.debug(f"Destination popup text: {text}")
+        self.popup_text = text
+        return name.upper().replace(' ', '') in text
+
+    def engage_supercruise_assist(self, dst_name) -> bool:
+        """ Turns on the ship's Supercruise Assist module for a destination, with the button in the popup of the
+        destination. The button name is checked first, as the button beside it unlocks the target.
+        @return: True if the module is on. The button is not pressed if it would turn it off.
+        """
+        res = self.show_navigation_tab()
+        if not res:
+            return False
+
+        pressed = False
+        if self.find_destination_in_list(dst_name):
+            self.keys.send("UI_Select")  # Open the popup
+            sleep(1)
+            for _ in range(4):
+                if self.is_popup_button("SUPERCRUISE ASSIST"):
+                    if "DEACTIVATE" in self.popup_text:
+                        logger.debug("Supercruise Assist is on already.")
+                        pressed = True
+                        break
+                    self.keys.send("UI_Select")
+                    sleep(0.5)
+                    pressed = True
+                    break
+                self.keys.send("UI_Right")
+                sleep(0.3)
+
+        self.hide_panel()
+        return pressed
+
     def request_docking(self) -> bool:
         """ Try to request docking with OCR.
         """
@@ -435,17 +478,28 @@ class EDNavigationPanel:
     def scroll_to_top_of_list(self) -> bool | None:
         """ Attempts to scroll to the top of the list by holding 'up' and waiting until the resulting OCR
         stops changing. This should be at the top of the list.
+        A short (filtered) list wraps around instead, so it never stops. Then we stay on any row.
         """
+        seen = set()
+        revisits = 0
         self.keys.send("UI_Down")  # go down in case we are at the top and don't want to go to the bottom
         self.keys.send("UI_Up", state=1)  # got to top row
 
         ocr_textlist_last = ""
         tries = 0
         in_list = False  # Have we seen one item yet? Prevents quiting if we have not selected the first item.
+        start = time.time()
         while 1:
+            # The text may never settle (i.e. unreadable row). By now we have scrolled to the top.
+            if time.time() - start > 20:
+                logger.debug("Top of list not confirmed by OCR, continuing.")
+                self.keys.send("UI_Up", state=0)
+                return True
+
             # Get the location panel image
             loc_panel = self.capture_location_panel()
             if loc_panel is None:
+                self.keys.send("UI_Up", state=0)
                 return None
 
             # Find the selected item/menu (solid orange)
@@ -460,13 +514,25 @@ class EDNavigationPanel:
 
             # OCR the selected item
             ocr_textlist = self.ocr.image_simple_ocr(img_selected)
-            if ocr_textlist is not None:
+            logger.debug(f"Scrolling to top, selected item: {ocr_textlist}")
+            if ocr_textlist:
+                # OCR is not consistent with spaces and may read the icon as a character, so ignore them
+                ocr_textlist = max(ocr_textlist, key=len).replace(' ', '')
                 # Check if list has not changed (we are at the top)
                 if ocr_textlist == ocr_textlist_last:
                     tries = tries + 1
                 else:
                     tries = 0
                     ocr_textlist_last = ocr_textlist
+                    if ocr_textlist in seen:
+                        revisits += 1
+                    seen.add(ocr_textlist)
+
+                # Back at rows we have already left, so the list wraps around
+                if revisits >= 2:
+                    logger.debug("The list wraps around, searching from here.")
+                    self.keys.send("UI_Up", state=0)
+                    return True
 
                 # Require some counts in case we hit multiple 'UNIDENTIFIED SIGNAL SOURCE',
                 # 'CONFLICT ZONE' or other repetitive text
@@ -474,10 +540,35 @@ class EDNavigationPanel:
                     self.keys.send("UI_Up", state=0)  # got to top row
                     return True
 
+    def is_destination_near_cursor(self, dst_name, rows: int = 6) -> bool:
+        """ Look for the destination in the highlighted row and the rows below it. In a short (filtered) list, or if it
+        is the current target, this finds it without scrolling to the top first.
+        @return: True if the destination is highlighted.
+        """
+        item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
+        for i in range(rows):
+            if i > 0:
+                self.keys.send("UI_Down")
+            loc_panel = self.capture_location_panel()
+            if loc_panel is None:
+                return False
+            img_selected, _ = self.ocr.get_highlighted_item_in_image(loc_panel, item)
+            if img_selected is None:
+                continue
+            ocr_textlist = self.ocr.image_simple_ocr(img_selected)
+            logger.debug(f"Row near the cursor: {ocr_textlist}")
+            if ocr_textlist and self.ocr.string_similarity(f"['{dst_name.upper()}']", str(ocr_textlist)) > 0.8:
+                logger.debug(f"Found '{dst_name}' near the cursor.")
+                return True
+        return False
+
     def find_destination_in_list(self, dst_name) -> bool:
         # tries is the number of rows to go through to find the item looking for
         # the Nav Panel should be filtered to reduce the number of rows in the list
         q_out = None
+
+        if self.is_destination_near_cursor(dst_name):
+            return True
 
         # Scroll to top of list
         res = self.scroll_to_top_of_list()
@@ -486,6 +577,10 @@ class EDNavigationPanel:
             return False
 
         y_last = -1
+        unreadable = 0
+        wrapped = False  # We may not have started at the top, so continue once from there
+        first_row = last_row = None
+        first_row_count = same_row_count = 0
         in_list = False  # Have we seen one item yet? Prevents quiting if we have not selected the first item.
         while 1:
             # Get the location panel image
@@ -501,6 +596,15 @@ class EDNavigationPanel:
             if img_selected is None and in_list:
                 logger.debug(f"Off end of list. Did not find '{dst_name}' in list.")
                 return False
+
+            if img_selected is None:
+                # No highlighted row detected, try the next one
+                unreadable += 1
+                logger.debug("No highlighted item detected in list.")
+                if unreadable >= 5:
+                    return False
+                self.keys.send("UI_Down")
+                continue
 
             if self.ap.debug_overlay:
                 # Scale the selected item down to the scale of the tab bar
@@ -522,15 +626,27 @@ class EDNavigationPanel:
 
             # Check if this item is above the last item (we cycled to top). The quad is a percent decimal (0.0 - 1.0).
             if quad.top < y_last - 0.1:
-                logger.debug(f"Cycled back to top. Did not find '{dst_name}' in list.")
-                return False
-            else:
-                y_last = quad.top
+                if wrapped:
+                    logger.debug(f"Cycled back to top. Did not find '{dst_name}' in list.")
+                    return False
+                wrapped = True
+            y_last = quad.top
 
             # OCR the selected item
             sim_match = 0.8  # Similarity match 0.0 - 1.0 for 0% - 100%)
             ocr_textlist = self.ocr.image_simple_ocr(img_selected)
             if ocr_textlist is not None:
+                # In a very short list, the jump back to the top is too small to notice above
+                row = (max(ocr_textlist, key=len, default='').replace(' ', ''), round(quad.top, 1))
+                first_row = first_row or row
+                # Several signal sources in a row look the same, so only count coming back from another row
+                same_row_count = same_row_count + 1 if row == last_row else 0
+                first_row_count += row == first_row and row != last_row
+                last_row = row
+                if (wrapped and row == first_row) or first_row_count > 3 or same_row_count > 40:
+                    logger.debug(f"Back at the first row. Did not find '{dst_name}' in list.")
+                    return False
+
                 sim = self.ocr.string_similarity(f"['{dst_name.upper()}']", str(ocr_textlist))
 
                 if self.ap.debug_overlay:
@@ -539,6 +655,7 @@ class EDNavigationPanel:
                                                           q_out.left, q_out.top - 25, (0, 255, 0))
                     self.ap.overlay.overlay_paint()
 
+                logger.debug(f"List item {ocr_textlist} matches '{dst_name}' {round(sim, 2)} (need {sim_match})")
                 #print(f"Similarity of ['{dst_name.upper()}'] and {str(ocr_textlist)} is {sim}")
                 if sim > sim_match:
                     logger.debug(f"Found '{dst_name}' in list.")

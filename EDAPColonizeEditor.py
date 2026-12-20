@@ -4,8 +4,11 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import json
 import os
+import threading
+import time
 from typing import TypedDict
 
+from ConstructionAssist import MarketSearchError, get_needs, rank_markets
 from EDlogger import logger
 from FleetCarrierMonitorDataParser import FleetCarrierMonitorDataParser, FleetCarrierCargo
 
@@ -114,9 +117,13 @@ def get_resources_required_dict(const_sites, const_id: int) -> dict[str, Resourc
 
 
 class ColonizeEditorTab:
-    def __init__(self, ed_ap, cb):
+    def __init__(self, ed_ap, cb, assist_var=None, assist_command=None):
         self.ap = ed_ap
         self.ap_ckb = cb
+        self.assist_var = assist_var  # Construction Assist checkbox state
+        self.assist_command = assist_command  # Called when the checkbox is clicked
+        self.assist_settings = {}
+        self._market_search = None
         self.tk_const_sites = ConstructionSites()
         self.const_sites = None
         self.frame = None
@@ -160,7 +167,7 @@ class ColonizeEditorTab:
 
         # Waypoints list (Treeview)
         columns = ("include", "system_name", "station_name", "progress")
-        self.waypoints_tree = ttk.Treeview(station_frame, columns=columns, show="headings")
+        self.waypoints_tree = ttk.Treeview(station_frame, columns=columns, show="headings", height=3)
 
         self.waypoints_tree.heading("include", text="Include")
         self.waypoints_tree.heading("system_name", text="System Name")
@@ -195,12 +202,246 @@ class ColonizeEditorTab:
         commodities_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
         self.commodities_tree = self.create_commodity_list(commodities_frame)
 
+        self.create_construction_assist(waypoints_container)
+
+    def create_construction_assist(self, parent):
+        frame = ttk.LabelFrame(parent, text="Construction Assist (orbital sites)", padding=(5, 5))
+        frame.pack(fill="x", pady=5)
+        frame.columnconfigure([1, 3], weight=1)
+
+        fields = [("Search near system (blank = site)", "Construction_SearchSystem"),
+                  ("Max distance (ly)", "Construction_MaxDistance"),
+                  ("Max distance from star (ls)", "Construction_MaxArrivalLS"),
+                  ("Max age of market data (days)", "Construction_MaxDaysAgo"),
+                  ("Site's Galaxy Map bookmark type", "Construction_GalBookmarkType"),
+                  ("Bookmark number (0 = use Nav Panel)", "Construction_GalBookmarkNumber")]
+        for i, (text, key) in enumerate(fields):
+            var = tk.StringVar(value=str(self.ap.config[key]))
+            self.assist_settings[key] = var
+            row, col = divmod(i, 2)
+            ttk.Label(frame, text=text).grid(row=row, column=col * 2, padx=5, pady=2, sticky="w")
+            if key == "Construction_GalBookmarkType":
+                entry = ttk.Combobox(frame, textvariable=var, state="readonly",
+                                     values=["Favorite", "System", "Body", "Station", "Settlement"])
+            else:
+                entry = ttk.Entry(frame, textvariable=var)
+            entry.grid(row=row, column=col * 2 + 1, padx=5, pady=2, sticky="ew")
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=3, column=0, columnspan=4, sticky="ew", pady=5)
+        self.find_button = ttk.Button(buttons, text="Find Markets", command=self.find_markets)
+        self.find_button.pack(side="left", padx=5)
+        ttk.Checkbutton(buttons, text="Construction Assist", variable=self.assist_var,
+                        command=self.assist_command).pack(side="left", padx=5)
+        self.dock_by_hand_var = tk.BooleanVar(value=bool(self.ap.config["Construction_DockByHand"]))
+        ttk.Checkbutton(buttons, text="I dock at Dodec stations by hand", variable=self.dock_by_hand_var,
+                        command=self.apply_assist_options).pack(side="left", padx=5)
+        self.planet_ports_var = tk.BooleanVar(value=bool(self.ap.config["Construction_PlanetPorts"]))
+        ttk.Checkbutton(buttons, text="Planetary ports (experimental)", variable=self.planet_ports_var,
+                        command=self.apply_assist_options).pack(side="left", padx=5)
+        self.assist_status = ttk.Label(buttons, text="")
+        self.assist_status.pack(side="left", padx=5)
+
+        columns = {"station": ("Market", 150), "system": ("System", 150), "distance": ("ly", 40),
+                   "arrival": ("ls", 50), "units": ("Units", 50), "goods": ("To buy there", 250)}
+        self.assist_views = ttk.Notebook(frame)
+        self.assist_views.grid(row=4, column=0, columnspan=4, sticky="ew", padx=5, pady=2)
+        self.progress_frame = ttk.Frame(self.assist_views, padding=(5, 5))
+        self.markets_frame = ttk.Frame(self.assist_views, padding=(5, 5))
+        self.assist_views.add(self.progress_frame, text="Progress")
+        self.assist_views.add(self.markets_frame, text="Markets")
+        self.create_assist_progress(self.progress_frame)
+
+        self.markets_tree = ttk.Treeview(self.markets_frame, columns=list(columns), show="headings", height=8)
+        for name, (text, width) in columns.items():
+            self.markets_tree.heading(name, text=text)
+            self.markets_tree.column(name, width=width, anchor=tk.W)
+        self.markets_tree.pack(fill="both", expand=True)
+
+    def create_assist_progress(self, parent):
+        parent.columnconfigure(1, weight=1)
+        self.progress_vars = {}
+        for row, name in enumerate(["Now", "Trip", "Hold", "Site", "Still needed", "Time left", "This run"]):
+            var = tk.StringVar(value="-")
+            self.progress_vars[name] = var
+            ttk.Label(parent, text=name + ":").grid(row=row, column=0, sticky="nw", padx=(0, 10))
+            # The small width keeps long texts from making the window wider
+            label = ttk.Label(parent, textvariable=var, justify="left", width=1, wraplength=600)
+            label.grid(row=row, column=1, sticky="ew")
+            # Long texts continue on the next line
+            label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width - 5, 100)))
+
+        activity_frame = ttk.Frame(parent)
+        activity_frame.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.activity_list = tk.Listbox(activity_frame, height=5)
+        scrollbar = ttk.Scrollbar(activity_frame, orient="vertical", command=self.activity_list.yview)
+        self.activity_list.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.activity_list.pack(side="left", fill="both", expand=True)
+        self._last_activity = 0
+        parent.after(500, self.update_assist_progress)
+
+    def update_assist_progress(self):
+        """ Show what Construction Assist is doing. It runs in another thread, so look at its progress regularly. """
+        try:
+            self.show_assist_progress()
+        except Exception as e:
+            logger.warning(f"Could not show the Construction Assist progress: {e}")
+        self.progress_frame.after(500, self.update_assist_progress)
+
+    def show_assist_progress(self):
+        p = self.ap.construction.progress
+        if p.started:
+            def minutes(secs):
+                return f"{int(secs) // 60}:{int(secs) % 60:02}"
+
+            now = time.time()
+            left = sum(p.needs.values())
+            needs = sorted(p.needs.items(), key=lambda x: -x[1])
+            secs_left = p.secs_left()
+            if not needs:
+                time_left = "-"
+            elif secs_left is None:
+                time_left = "Shown after the first delivery"
+            else:
+                mins = round(secs_left / 60)
+                time_left = f"About {mins // 60} h {mins % 60:02} min without breaks, at the pace of this run"
+            texts = {
+                "Now": f"{p.step} ({minutes(now - p.step_since)})" if p.running
+                else f"{p.result} Last step: {p.step}",
+                "Trip": p.trip or "-",
+                "Hold": p.hold or "-",
+                "Site": f"{p.site}, {p.percent:.1f}% complete" if p.site else "-",
+                "Still needed": (f"{left:,} t, about {-(-left // p.capacity):,} loads: " if p.capacity else "") +
+                ", ".join(f"{p.names.get(key, key)} {qty:,}" for key, qty in needs) if needs else "-",
+                "Time left": time_left,
+                "This run": f"{p.deliveries} deliveries, {p.delivered:,} t, "
+                            f"{minutes((now if p.running else p.ended) - p.started)} min",
+            }
+            for name, text in texts.items():
+                if self.progress_vars[name].get() != text:
+                    self.progress_vars[name].set(text)
+
+        new = [entry for entry in list(self.ap.construction.activity) if entry[0] > self._last_activity]
+        if new:
+            at_end = self.activity_list.yview()[1] >= 1.0  # Do not move the list while the user reads older lines
+            for number, when, text in new:
+                self.activity_list.insert(tk.END, f"{when}  {text}")
+                self._last_activity = number
+            extra = self.activity_list.size() - 300
+            if extra > 0:
+                self.activity_list.delete(0, extra - 1)
+            if at_end:
+                self.activity_list.yview(tk.END)
+
+    def apply_assist_options(self):
+        """ Takes effect at the next market search, also while the assist is running. """
+        self.ap.config["Construction_DockByHand"] = self.dock_by_hand_var.get()
+        self.ap.config["Construction_PlanetPorts"] = self.planet_ports_var.get()
+
+    def apply_assist_settings(self) -> bool:
+        """ Copy the Construction Assist settings to the config. They are kept by 'Save All Settings'. """
+        limits = {"Construction_MaxDistance": (1, 500), "Construction_MaxArrivalLS": (1, 1000000),
+                  "Construction_MaxDaysAgo": (1, 365), "Construction_GalBookmarkNumber": (0, 1000)}
+        values = {}
+        for key, var in self.assist_settings.items():
+            value = var.get().strip()
+            if key in limits:
+                low, high = limits[key]
+                if not value.isdecimal() or not low <= int(value) <= high:
+                    self.show_assist_status(f"{key.split('_')[1]} must be a whole number from {low} to {high}.")
+                    return False
+                value = int(value)
+            values[key] = value
+        self.ap.config.update(values)
+        self.apply_assist_options()
+        return True
+
+    def show_assist_status(self, text: str):
+        self.assist_status.config(text=text)
+        if text:
+            self.ap_ckb('log', text)
+
+    def get_assist_site(self) -> dict | None:
+        """ The selected construction site, or the only unfinished one. """
+        selected = self.get_selected_waypoint()
+        const_sites = read_json_file(self._filepath)
+        if not const_sites:
+            self.show_assist_status("No construction sites recorded. Dock at the site once to record it.")
+            return None
+
+        if selected is not None:
+            site = const_sites.get(str(selected.market_id.get()))
+            if site is not None:
+                return site
+        sites = [site for site in const_sites.values() if not site.get('ConstructionComplete')]
+        if len(sites) == 1:
+            return sites[0]
+        self.show_assist_status("Click 'Open' and select a construction site.")
+        return None
+
+    def prepare_construction_assist(self) -> int | None:
+        """ Apply the settings and return the market ID of the site to haul to, or None if not ready. """
+        self.show_assist_status("")
+        if not self.apply_assist_settings():
+            return None
+        site = self.get_assist_site()
+        if site:
+            self.assist_views.select(self.progress_frame)
+        return site['MarketID'] if site else None
+
+    def find_markets(self):
+        """ Search for markets in the background, so the window stays responsive. """
+        self.show_assist_status("")
+        if not self.apply_assist_settings():
+            return
+        site = self.get_assist_site()
+        if site is None:
+            return
+        needs = get_needs(site)
+        if not needs:
+            self.show_assist_status("The site has everything it needs.")
+            return
+
+        self._market_search = None
+        self.assist_views.select(self.markets_frame)
+
+        def search():
+            try:
+                markets = self.ap.construction.find_markets(site['SystemName'], needs)
+                free = self.ap.jn.ship_state()['cargo_capacity'] or 0
+                self._market_search = (rank_markets(markets, needs, free), None)
+            except MarketSearchError as e:
+                self._market_search = ([], str(e))
+            except Exception as e:
+                logger.exception("Market search failed")
+                self._market_search = ([], f"Market search failed: {e}")
+
+        self.find_button.config(state="disabled")
+        self.assist_status.config(text="Searching...")
+        threading.Thread(target=search, daemon=True).start()
+        self.frame.after(200, self.check_market_search)
+
+    def check_market_search(self):
+        if self._market_search is None:
+            self.frame.after(200, self.check_market_search)
+            return
+
+        ranked, error = self._market_search
+        self.find_button.config(state="normal")
+        self.markets_tree.delete(*self.markets_tree.get_children())
+        for market, plan in ranked[:50]:
+            self.markets_tree.insert('', 'end', values=(
+                market.station, market.system, round(market.distance), round(market.arrival), sum(plan.values()),
+                ", ".join(f"{qty} {key}" for key, qty in plan.items())))
+        self.show_assist_status(error or f"{len(ranked)} markets found.")
+
     def create_commodity_list(self, parent):
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
 
         columns = ("name", "required", "provided", "need", "on_fleetcarrier", "to_buy")
-        tree = ttk.Treeview(frame, columns=columns, show="headings")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=6)
         tree.heading("name", text="Name")
         tree.column("name", width=150)
         tree.heading("required", text="Required")

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from difflib import SequenceMatcher
 import json
 import os
 from copy import copy
@@ -10,7 +11,7 @@ from MarketParser import MarketParser
 from StatusParser import StatusParser
 from time import sleep
 from EDlogger import logger
-from Screen_Regions import Quad, load_calibrated_regions
+from Screen_Regions import Quad, load_calibrated_regions, get_centred_image
 
 """
 File:StationServicesInShip.py    
@@ -249,9 +250,65 @@ class CommoditiesMarket:
         keys.send('UI_Right')  # Go to top of commodities list
         return True
 
-    def buy_commodity(self, keys, name: str, qty: int, free_cargo: int) -> tuple[bool, int]:
+    def read_market_text(self, left: int, top: int, right: int, bottom: int) -> str:
+        """ Read text from the commodities market screen.
+        The position is in pixels at 1920x1080. The game keeps that shape in the middle of wider or taller screens. """
+        image = get_centred_image(self.ap.scr, left, top, right, bottom)
+        return "".join(self.ocr.image_simple_ocr(image) or []).upper().replace(' ', '')
+
+    def read_selected_commodity(self, names: list[str]) -> str:
+        """ Get the name of the highlighted commodity, which is shown at the top of the panel on the right.
+        @param names: All names that can be in the list, to not confuse similar names.
+        @return: One of the names, or an empty string if it cannot be read.
+        """
+        text = self.read_market_text(1372, 200, 1825, 237)
+        scores = {n: SequenceMatcher(None, n.upper().replace(' ', ''), text).ratio() for n in names}
+        best = max(scores, key=scores.get, default='')
+        logger.debug(f"Selected commodity reads '{text}', best match '{best}' {scores.get(best, 0):.2f}")
+        return best if scores.get(best, 0) >= 0.8 else ''
+
+    def select_commodity(self, keys, name: str, index: int, names: list[str]) -> bool:
+        """ Highlight a commodity in the list and check on screen that it is the right one.
+        @param index: The position in the full list. It does not apply if a filter hides some of the list.
+        """
+        sleep(0.5)
+        selected = self.read_selected_commodity(names)
+        if selected == name:
+            return True
+        if selected != names[0]:
+            keys.send('UI_Up', hold=5.0)  # go up to top of list
+            sleep(0.5)
+            selected = self.read_selected_commodity(names)
+
+        # If the list starts as expected it is most likely complete, so go straight to the position
+        if selected == names[0] and index > 0:
+            keys.send('UI_Down', hold=0.05, repeat=index)
+            sleep(0.5)
+            if self.read_selected_commodity(names) == name:
+                return True
+            keys.send('UI_Up', hold=5.0)  # go up to top of list
+            sleep(0.5)
+            selected = self.read_selected_commodity(names)
+
+        # Some rows are hidden by a filter, so look at each row
+        self.ap_ckb('log', f"{name} is not at the expected position, looking through the list.")
+        previous = None
+        for _ in range(index + 1):  # A filter only removes rows, so it cannot be further down
+            if selected == name:
+                return True
+            if selected and selected == previous:
+                break  # End of the list
+            previous = selected
+            keys.send('UI_Down', hold=0.05)
+            sleep(0.3)
+            selected = self.read_selected_commodity(names)
+        self.ap_ckb('log', f"{name} is not in the list. Is it hidden by a filter in the commodities market?")
+        return False
+
+    def buy_commodity(self, keys, name: str, qty: int, free_cargo: int, check: bool = False) -> tuple[bool, int]:
         """ Buy qty of commodity. If qty >= 9999 then buy as much as possible.
-        Assumed to be in the commodities buy screen in the list. """
+        Assumed to be in the commodities buy screen in the list.
+        @param check: Check on screen that the right commodity is selected, and do not buy if it is not. """
 
         # If we are updating requirement count, me might have all the qty we need
         if qty <= 0:
@@ -289,9 +346,13 @@ class CommoditiesMarket:
                     self.market_parser.current_data['Items'][i]['StockBracket'] = 0
 
         if index > -1:
-            keys.send('UI_Up', hold=5.0)  # go up to top of list
-            sleep(1.0)
-            keys.send('UI_Down', hold=0.05, repeat=index)  # go down # of times user specified
+            if check:
+                if not self.select_commodity(keys, name, index, [i['Name_Localised'] for i in buyable_items]):
+                    return False, 0
+            else:
+                keys.send('UI_Up', hold=5.0)  # go up to top of list
+                sleep(1.0)
+                keys.send('UI_Down', hold=0.05, repeat=index)  # go down # of times user specified
 
             # # Get the goods panel image
             # goods_panel = self.capture_goods_panel()

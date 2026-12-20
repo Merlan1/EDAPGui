@@ -20,6 +20,15 @@ Author: sumzer0@yahoo.com
 """
 
 
+def get_centred_image(scr, left: int, top: int, right: int, bottom: int):
+    """ Get a part of the screen. The position is in pixels at 1920x1080.
+    The game keeps that shape in the middle of wider or taller screens. """
+    scale = min(scr.screen_width / 1920, scr.screen_height / 1080)
+    x_off, y_off = (scr.screen_width - 1920 * scale) / 2, (scr.screen_height - 1080 * scale) / 2
+    return scr.get_screen(x_off + left * scale, y_off + top * scale,
+                          x_off + right * scale, y_off + bottom * scale, rgb=False)
+
+
 class Point:
     """Creates a point on a coordinate plane with values x and y."""
 

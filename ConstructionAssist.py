@@ -1,0 +1,664 @@
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from time import sleep
+from urllib.parse import quote
+
+import cv2
+import requests
+
+from EDAP_data import FlagsDocked
+from EDJournal import StationType, read_construction
+from EDlogger import logger
+from PlanetLanding import PlanetLanding, PlanetLandingError
+
+"""
+File: ConstructionAssist.py
+
+Description:
+  Hauls commodities to an orbital construction site until it is complete. Markets are found with the
+  Ardent Insight API (https://github.com/iaincollins/ardent-api), which is fed by EDDN.
+
+  What is still needed is always taken from the ColonisationConstructionDepot journal event, never from a
+  running count, and each purchase and delivery is confirmed with Cargo.json.
+"""
+
+ARDENT_URL = "https://api.ardent-insight.com/v2"
+CACHE_SECS = 30 * 60
+MAX_TRAVEL_TRIES = 3
+MAX_BAD_MARKETS = 3
+MAX_BUY_TRIES = 3
+MAX_BUY_STOPS = 3  # Markets to visit before delivering a part-filled hold
+MIN_FREE_FRACTION = 0.25  # Deliver once less than this fraction of the hold is free
+
+# Only stations in space. Landing at planetary ports is less reliable.
+ORBITAL_STATIONS = {'coriolis', 'orbis', 'ocellus', 'bernal', 'dodec', 'asteroidbase', 'outpost'}
+# Ports on planets. Only used with 'Construction_PlanetPorts', see PlanetLanding.py.
+PLANET_PORTS = {'craterport', 'crateroutpost'}
+# The game's docking computer sometimes hits these. The user can choose to dock there by hand.
+DOCK_BY_HAND_STATIONS = {'dodec'}
+DOCK_BY_HAND_SECS = 20 * 60  # Time to wait for the user to dock
+PAD_SIZES = {'S': 1, 'M': 2, 'L': 3}
+
+# Defaults for AP.json
+CONSTRUCTION_CONFIG = {
+    "Construction_SearchSystem": "",  # Search for markets near this system. Blank for the site's system.
+    "Construction_MaxDistance": 50,  # Max distance of a market from the search system in ly
+    "Construction_MaxArrivalLS": 2000,  # Max distance of a market from its star in ls
+    "Construction_MaxDaysAgo": 7,  # Max age of the market data in days
+    "Construction_GalBookmarkType": "Favorite",  # Galaxy map bookmark of the site
+    "Construction_GalBookmarkNumber": 0,  # 0 = find the site by name in the Nav Panel
+    "Construction_PlanetPorts": False,  # Experimental: also use ports on planets
+    "Construction_DockByHand": False,  # The user docks where the docking computer may hit the station
+}
+
+
+class AssistStop(Exception):
+    """ Ends the assist. The message is the reason shown to the user. """
+
+
+class MarketSearchError(Exception):
+    """ The market search failed. """
+
+
+@dataclass
+class Market:
+    market_id: int
+    station: str
+    system: str
+    distance: float  # ly from the search system
+    arrival: float  # ls from the star
+    stock: dict[str, int] = field(default_factory=dict)
+    dock_by_hand: bool = False
+    on_planet: bool = False
+
+
+def commodity_key(name: str) -> str:
+    """ Common key for a commodity: '$CMMComposite_name;' and 'cmmcomposite' both give 'cmmcomposite'. """
+    key = name.strip().lower()
+    if key.startswith('$'):
+        key = key[1:]
+    if key.endswith('_name;'):
+        key = key[:-len('_name;')]
+    return key
+
+
+def display_name(station: str) -> str:
+    """ Station name as shown in game. The journal has '$EXT_PANEL_ColonisationShip; Name' for a colonisation ship. """
+    prefix = '$EXT_PANEL_ColonisationShip;'
+    if station.startswith(prefix):
+        return f"System Colonisation Ship {station[len(prefix):].strip()}".strip()
+    return station
+
+
+def get_needs(depot: dict) -> dict[str, int]:
+    """ Commodities the construction site still needs. """
+    needs = {}
+    for item in depot['ResourcesRequired']:
+        qty = item['RequiredAmount'] - item['ProvidedAmount']
+        if qty > 0:
+            needs[commodity_key(item['Name'])] = qty
+    return needs
+
+
+def total_provided(depot: dict) -> int:
+    return sum(item['ProvidedAmount'] for item in depot['ResourcesRequired'])
+
+
+def allocate(to_buy: dict[str, int], stock: dict[str, int], free: int) -> dict[str, int]:
+    """ Fill the free cargo space from the stock, largest amounts first. """
+    amounts = {key: min(qty, stock.get(key, 0)) for key, qty in to_buy.items()}
+    plan = {}
+    for key, qty in sorted(amounts.items(), key=lambda x: (-x[1], x[0])):
+        qty = min(qty, free)
+        if qty > 0:
+            plan[key] = qty
+            free -= qty
+    return plan
+
+
+def rank_markets(markets: list[Market], to_buy: dict[str, int], free: int) -> list[tuple[Market, dict[str, int]]]:
+    """ Useful markets and what to buy there, best first. Best is the most units per estimated trip time. """
+    ranked = []
+    for market in markets:
+        plan = allocate(to_buy, market.stock, free)
+        if plan:
+            # Rough estimate: docking/trading, about 20ly jumps both ways and supercruise.
+            secs = 600 + 120 * math.ceil(market.distance / 20) + 0.1 * market.arrival + 420 * market.on_planet
+            ranked.append((sum(plan.values()) / secs, market, plan))
+    ranked.sort(key=lambda x: -x[0])
+    return [(market, plan) for _, market, plan in ranked]
+
+
+class MarketFinder:
+    """ Finds markets with the Ardent Insight API. """
+    def __init__(self):
+        self._cache = {}
+
+    def _get_exports(self, system: str, key: str, min_volume: int, max_distance: int, max_days: int) -> list[dict]:
+        cache_key = (system.upper(), key, min_volume, max_distance, max_days)
+        cached = self._cache.get(cache_key)
+        if cached and time.time() - cached[0] < CACHE_SECS:
+            return cached[1]
+
+        url = f"{ARDENT_URL}/system/name/{quote(system, safe='')}/commodity/name/{quote(key, safe='')}"
+        # The nearby search leaves out the system itself, so get that separately
+        data = [row for row in self._request(url, system, {'maxDaysAgo': max_days})
+                if (row.get('stock') or 0) >= min_volume]
+        data += self._request(f"{url}/nearby/exports", system,
+                              {'minVolume': min_volume, 'maxDistance': max_distance,
+                               'maxDaysAgo': max_days, 'fleetCarriers': 'false'})
+        self._cache[cache_key] = (time.time(), data)
+        return data
+
+    @staticmethod
+    def _request(url: str, system: str, params: dict) -> list[dict]:
+        try:
+            resp = requests.get(url, timeout=30, headers={'User-Agent': 'EDAPGui'}, params=params)
+            if resp.status_code == 404:
+                raise MarketSearchError(f"The market search does not know '{system}'. "
+                                        f"Set 'Search near system' to a nearby populated system.")
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning(f"Market search failed: {e}")
+            raise MarketSearchError("The market search (ardent-insight.com) failed. Check the log file.") from e
+
+    def find(self, system: str, needs: dict[str, int], pad_size: int, max_distance: int, max_arrival: int,
+             max_days: int, dock_by_hand: bool = False, planet_ports: bool = False) -> list[Market]:
+        """ Orbital stations selling any of the needed commodities.
+        @param dock_by_hand: The user docks at the station types that the docking computer may hit.
+        @param planet_ports: Include ports on planets.
+        """
+        station_types = ORBITAL_STATIONS | (PLANET_PORTS if planet_ports else set())
+        markets: dict[int, Market] = {}
+        for key, qty in needs.items():
+            for row in self._get_exports(system, key, min(qty, 100), max_distance, max_days):
+                station_type = (row.get('stationType') or '').lower()
+                if (station_type not in station_types
+                        or (row.get('maxLandingPadSize') or 0) < pad_size
+                        or row.get('distanceToArrival') is None
+                        or row['distanceToArrival'] > max_arrival):
+                    continue
+                market = markets.setdefault(row['marketId'], Market(
+                    row['marketId'], row['stationName'], row['systemName'],
+                    row.get('distance') or 0, row['distanceToArrival'],
+                    dock_by_hand=dock_by_hand and station_type in DOCK_BY_HAND_STATIONS,
+                    on_planet=station_type in PLANET_PORTS))
+                market.stock[key] = row.get('stock') or 0
+        return list(markets.values())
+
+
+@dataclass
+class Progress:
+    """ What the assist is doing, for the Colonization tab. Written by the assist, only read by the GUI. """
+    running: bool = False
+    step: str = ""
+    step_since: float = 0.0
+    started: float = 0.0
+    ended: float = 0.0
+    result: str = ""  # Why it ended
+    trip: str = ""
+    hold: str = ""
+    site: str = ""
+    needs: dict[str, int] = field(default_factory=dict)
+    names: dict[str, str] = field(default_factory=dict)  # Commodity key: name shown in game
+    percent: float = 0.0
+    capacity: int = 0
+    deliveries: int = 0
+    delivered: int = 0
+    first_delivery: tuple[float, int] | None = None  # (time, units)
+    last_delivery: float = 0.0
+
+    def add_delivery(self, units: int):
+        self.last_delivery = time.time()
+        if self.first_delivery is None:
+            self.first_delivery = (self.last_delivery, units)
+        self.deliveries += 1
+        self.delivered += units
+
+    def secs_left(self) -> float | None:
+        """ Time to deliver the rest at the pace of this run, or None before the first delivery. """
+        if self.first_delivery is None:
+            return None
+        # From delivery to delivery is a whole round trip. The first one may have started half way.
+        start, units = self.first_delivery
+        units, secs = self.delivered - units, self.last_delivery - start
+        if units <= 0 or secs <= 0:
+            units, secs = self.delivered, self.last_delivery - self.started
+        return sum(self.needs.values()) * secs / units
+
+
+class ConstructionAssist:
+    def __init__(self, ed_ap, cb):
+        self.ap = ed_ap
+        self._use_mission_list = True
+        self.ap_ckb = cb
+        self.finder = MarketFinder()
+        self.progress = Progress()
+        self.activity = deque(maxlen=300)  # (number, time, text)
+        self._activity_count = 0
+        self._reset()
+
+    def _reset(self):
+        self._site = {}
+        self._site_id = 0
+        self._depot = {}
+        self._bad_markets = set()
+        self._bad_items = set()  # (market id, commodity)
+        self._seen_stock = {}  # Market id: (time, stock). Actual stock seen, which replaces the searched stock.
+
+    def _log(self, msg: str):
+        self.ap_ckb('log+vce', msg)
+
+    def add_activity(self, text: str):
+        """ Keep a message for the activity list in the Colonization tab. """
+        self._activity_count += 1
+        self.activity.append((self._activity_count, time.strftime('%H:%M:%S'), text))
+
+    def _step(self, text: str):
+        self.progress.step = text
+        self.progress.step_since = time.time()
+        logger.info(f"Construction Assist step: {text}")
+
+    def _name(self, key: str) -> str:
+        return self.progress.names.get(key, key)
+
+    def _list(self, goods: dict[str, int]) -> str:
+        return ", ".join(f"{qty:,} t {self._name(key)}" for key, qty in goods.items() if qty > 0)
+
+    def _show_site(self):
+        self.progress.needs = get_needs(self._depot)
+        self.progress.percent = (self._depot.get('ConstructionProgress') or 0) * 100
+
+    def _show_hold(self):
+        cargo = self._cargo()
+        self.progress.hold = f"{sum(cargo.values()):,} of {self.progress.capacity:,} t"
+        if any(cargo.values()):
+            self.progress.hold += f" ({self._list(cargo)})"
+
+    def run(self, market_id):
+        """ Haul to the construction site until it is complete or something goes wrong. """
+        self._reset()
+        self._use_mission_list = True
+        self.progress = Progress(running=True, started=time.time(), result="Stopped before it was finished.")
+        try:
+            self._step("Checking the site and the ship")
+            self._start(market_id)
+            self._haul()
+            self.progress.result = "The site has everything it needs."
+            self._log("Construction Assist: the site has everything it needs.")
+        except (AssistStop, MarketSearchError) as e:
+            self.progress.result = f"Stopped: {e}"
+            logger.warning(f"Construction Assist stopped: {e}")
+            self._log(f"Construction Assist stopped. {e}")
+        except Exception as e:
+            self.progress.result = f"Stopped by an error: {e}"
+            raise
+        finally:  # Also when the user stops it
+            self.progress.ended = time.time()
+            self.progress.running = False
+        self.ap.update_ap_status("Idle")
+
+    def _start(self, market_id):
+        sites = read_construction() or {}
+        site = sites.get(str(market_id))
+        if site is None:
+            raise AssistStop("Construction site not found. Dock at it once to record what it needs.")
+        if not isinstance(site.get('StationName'), str) or not site['StationName'] or not site.get('SystemName'):
+            raise AssistStop("The site's name is not known. Dock at it once to record it.")
+        if 'PLANETARY CONSTRUCTION' in site['StationName'].upper():
+            raise AssistStop("Only orbital construction sites are supported.")
+
+        ship = self.ap.jn.ship_state()
+        if not ship['cargo_capacity']:
+            raise AssistStop("The ship has no cargo capacity.")
+        if not ship['has_adv_dock_comp']:
+            raise AssistStop("An Advanced Docking Computer is required.")
+        if ship['ship_size'] not in PAD_SIZES:
+            raise AssistStop("The ship's landing pad size is not known.")
+        if self.ap.config['AutomaticLogout']:
+            raise AssistStop("Turn off 'Automatic logout', as it would log out after the first route.")
+
+        self._site = site
+        self._site_id = int(market_id)
+        self._depot = site
+        self.progress.capacity = ship['cargo_capacity']
+        self.progress.site = f"{display_name(site['StationName'])} in {site['SystemName']}"
+        self.progress.names = {commodity_key(i['Name']): i.get('Name_Localised') or commodity_key(i['Name'])
+                               for i in site['ResourcesRequired']}
+        self._show_site()
+
+    def _haul(self):
+        stops = 0
+        while True:
+            if self._depot.get('ConstructionFailed'):
+                raise AssistStop("The construction has failed.")
+            needs = get_needs(self._depot)
+            if self._depot.get('ConstructionComplete') or not needs:
+                return
+
+            self._show_hold()
+            cargo = self._cargo()
+            capacity = self.ap.jn.ship_state()['cargo_capacity']
+            free = capacity - sum(cargo.values())
+            useful = sum(min(cargo.get(key, 0), qty) for key, qty in needs.items())
+            to_buy = {key: qty - cargo.get(key, 0) for key, qty in needs.items() if qty > cargo.get(key, 0)}
+
+            choice = None
+            if to_buy and free > 0 and not (useful and (stops >= MAX_BUY_STOPS or free < capacity * MIN_FREE_FRACTION)):
+                choice = self._choose_market(to_buy, free)
+
+            if choice is not None:
+                self._buy_at(choice, to_buy, free)
+                stops += 1
+            elif useful:
+                self._deliver()
+                stops = 0
+            elif free <= 0:
+                raise AssistStop("The hold is full of cargo the site does not need.")
+            else:
+                raise AssistStop(f"No suitable market found for: {', '.join(sorted(to_buy))}.")
+
+    # --- Markets ---
+
+    def find_markets(self, system: str, needs: dict[str, int]) -> list[Market]:
+        """ Markets selling the needed commodities, using the configured limits. """
+        cfg = self.ap.config
+        return self.finder.find(cfg['Construction_SearchSystem'] or system, needs,
+                                PAD_SIZES.get(self.ap.jn.ship_state()['ship_size'], 3),
+                                cfg['Construction_MaxDistance'], cfg['Construction_MaxArrivalLS'],
+                                cfg['Construction_MaxDaysAgo'], cfg['Construction_DockByHand'],
+                                cfg['Construction_PlanetPorts'])
+
+    def _choose_market(self, to_buy: dict[str, int], free: int) -> Market | None:
+        self._step(f"Searching markets for {len(to_buy)} commodities")
+        self.progress.trip = ""
+        self.ap.update_ap_status("Finding market")
+        markets = []
+        for m in self.find_markets(self._site['SystemName'], to_buy):
+            if m.market_id in self._bad_markets:
+                continue
+            seen = self._seen_stock.get(m.market_id)
+            stock = seen[1] if seen and time.time() - seen[0] < CACHE_SECS else m.stock
+            stock = {k: v for k, v in stock.items() if (m.market_id, k) not in self._bad_items}
+            markets.append(Market(m.market_id, m.station, m.system, m.distance, m.arrival, stock, m.dock_by_hand, m.on_planet))
+
+        ranked = rank_markets(markets, to_buy, free)
+        return ranked[0][0] if ranked else None
+
+    def _reject_market(self, market: Market, reason: str):
+        self._bad_markets.add(market.market_id)
+        self._log(f"Skipping {market.station}: {reason}")
+        if len(self._bad_markets) >= MAX_BAD_MARKETS:
+            raise AssistStop(f"{MAX_BAD_MARKETS} markets could not be used.")
+
+    def _buy_at(self, market: Market, to_buy: dict[str, int], free: int):
+        self._log(f"Going to {market.station} in {market.system} to buy commodities.")
+        self.progress.trip = (f"Buy {self._list(allocate(to_buy, market.stock, free))} at {market.station}, "
+                              f"{market.system} ({market.distance:.0f} ly from the site)")
+        if not self._travel(market.system, market.station, market.market_id, dock_by_hand=market.dock_by_hand,
+                            on_planet=market.on_planet):
+            self._reject_market(market, "could not dock there.")
+            return
+
+        self._step("Opening the commodities market")
+        stn = self.ap.stn_svcs_in_ship
+        parser = stn.commodities_market.market_parser
+        if not self._open_market(stn, parser, market.market_id):
+            self.ap.ship_control.goto_cockpit_view()
+            self._reject_market(market, "could not open the commodities market.")
+            return
+
+        # What is really for sale, in the order shown on screen
+        items = [(commodity_key(i['Name']), i) for i in parser.get_buyable_items() or []]
+        stock = {key: item['Stock'] for key, item in items}
+        plan = allocate(to_buy, {k: v for k, v in stock.items() if (market.market_id, k) not in self._bad_items}, free)
+
+        total = 0
+        if plan:
+            stn.commodities_market.select_buy(self.ap.keys)
+        # Work from the bottom of the list up. An item that sells out leaves the list and moves up the items
+        # below it, so this keeps the positions of the remaining items correct.
+        for key, item in reversed(items):
+            if key not in plan:
+                continue
+            before = self._cargo()
+            space = self.ap.jn.ship_state()['cargo_capacity'] - sum(before.values())
+            # A single lost key press spoils the purchase. If nothing arrives, start again from the cockpit.
+            for attempt in range(MAX_BUY_TRIES):
+                if attempt > 0:
+                    self._step("Opening the commodities market again")
+                    self._log(f"Nothing was bought, trying again ({attempt + 1} of {MAX_BUY_TRIES}).")
+                    if not self._open_market(stn, parser, market.market_id, reopen=True):
+                        break
+                    if self._cargo() != before:
+                        break  # It was bought after all
+                    stn.commodities_market.select_buy(self.ap.keys)
+                self._step(f"Buying {min(plan[key], space):,} t {item['Name_Localised']} "
+                           f"(try {attempt + 1} of {MAX_BUY_TRIES})")
+                ordered, _ = stn.commodities_market.buy_commodity(self.ap.keys, item['Name_Localised'], plan[key],
+                                                                  space, check=True)
+                if ordered:
+                    self._step(f"Waiting for the {item['Name_Localised']} to arrive in the hold")
+                    if self._wait(lambda: self._cargo() != before, 10):
+                        break
+                self._save_screen('buy_failed')
+            after = self._cargo()
+            wrong = [k for k in after if k != key and after[k] > before.get(k, 0)]
+            if wrong:
+                raise AssistStop(f"Bought {', '.join(wrong)} instead of {key}. Check the commodities market screen.")
+            bought = after.get(key, 0) - before.get(key, 0)
+            if bought <= 0:
+                self._bad_items.add((market.market_id, key))
+                self.ap_ckb('log', f"Could not buy {item['Name_Localised']}.")
+            else:
+                self.ap_ckb('log', f"Bought {bought:,} t {item['Name_Localised']}.")
+            self._show_hold()
+            total += max(bought, 0)
+            stock[key] -= max(bought, 0)
+
+        self._seen_stock[market.market_id] = (time.time(), stock)
+        self.ap.ship_control.goto_cockpit_view()
+        if total == 0:
+            self._reject_market(market, "nothing could be bought.")
+
+    def _save_screen(self, name: str):
+        """ Keep a picture of the game, to find out what went wrong. """
+        try:
+            path = f"{self.ap.debug_image_folder}/{name} {time.strftime('%Y-%m-%d %H-%M-%S')}.png"
+            cv2.imwrite(path, self.ap.scr.get_screen_full())
+            logger.info(f"Saved screen to {path}")
+        except Exception as e:
+            logger.warning(f"Could not save the screen: {e}")
+
+    def _open_market(self, stn, parser, market_id: int, reopen: bool = False) -> bool:
+        """ Open the commodities market and wait for the game to write its data.
+        @param reopen: We had this market open before, so the data we have is fine.
+        """
+        old = (parser.get_market_data() or {}).get('timestamp')
+        if not stn.goto_commodities_market():
+            return False
+
+        def updated():
+            data = parser.get_market_data()
+            return bool(data) and (reopen or data['timestamp'] != old) and data['MarketID'] == market_id
+        return self._wait(updated, 30)
+
+    # --- Construction site ---
+
+    def _deliver(self):
+        # If we are already docked, the last event is from this visit
+        previous = None if self._docked_at(self._site_id) else self._depot_event()
+        self._log(f"Delivering to {display_name(self._site['StationName'])}.")
+        self.progress.trip = f"Deliver {self._list(self._cargo())} to {self.progress.site}"
+        if not self._travel(self._site['SystemName'], self._site['StationName'], self._site_id,
+                            self.ap.config['Construction_GalBookmarkNumber'], mission=True):
+            raise AssistStop("Could not dock at the construction site.")
+        if self.ap.jn.ship_state()['exp_station_type'] not in (StationType.SpaceConstructionDepot,
+                                                               StationType.ColonisationShip):
+            raise AssistStop("The destination is not an orbital construction site.")
+
+        # Others may have delivered since the last visit
+        self._step("Waiting for the site to report what it needs")
+        if not self._wait(lambda: self._new_depot_event(previous), 60):
+            raise AssistStop("The game did not report what the site needs.")
+        self._depot = self._depot_event()
+        self._show_site()
+        needs = get_needs(self._depot)
+        before = self._cargo()
+        if self._depot['ConstructionComplete'] or not any(before.get(key) for key in needs):
+            return
+
+        def carried():
+            cargo = self._cargo()
+            return sum(cargo.get(key, 0) for key in needs)
+
+        carried_before = carried()
+        provided_before = total_provided(self._depot)
+        stn = self.ap.stn_svcs_in_ship
+        self._step(f"Transferring {carried_before:,} t to the site")
+        stn.goto_construction_services()
+        stn.sell_to_colonisation_ship(self.ap)
+        self._wait(lambda: carried() < carried_before, 10)
+        self.ap.ship_control.goto_cockpit_view()
+
+        delivered = carried_before - carried()
+        if delivered <= 0:
+            raise AssistStop("The delivery did not go through. The cargo is still on board.")
+
+        self._step("Waiting for the site to confirm the delivery")
+        # Wait for the site to report the delivery, or we would buy the same goods again
+        def reported():
+            depot = self._depot_event()
+            return depot is not None and total_provided(depot) >= provided_before + delivered
+        if not self._wait(reported, 60):
+            raise AssistStop(f"Delivered {delivered} units, but the site did not report them.")
+        self._depot = self._depot_event()
+        self.progress.add_delivery(delivered)
+        self._show_site()
+        self._show_hold()
+        self._log(f"Delivered {delivered} units. "
+                  f"Construction is {self._depot['ConstructionProgress'] * 100:.0f}% complete.")
+
+    def _depot_event(self) -> dict | None:
+        """ The latest construction depot journal event, if it is for our site. """
+        depot = self.ap.jn.ship_state()['ConstructionDepotDetails']
+        if isinstance(depot, dict) and depot.get('MarketID') == self._site_id:
+            return depot
+        return None
+
+    def _new_depot_event(self, previous: dict | None) -> bool:
+        # The journal parser makes a new dict for each event, even if the contents are the same
+        depot = self._depot_event()
+        return depot is not None and depot is not previous
+
+    # --- Travel ---
+
+    def _docked_at(self, market_id: int) -> bool:
+        return self.ap.status.get_flag(FlagsDocked) and self.ap.jn.ship_state()['MarketID'] == market_id
+
+    def _travel(self, system: str, station: str, market_id: int, gal_bookmark: int = 0,
+                mission: bool = False, dock_by_hand: bool = False, on_planet: bool = False) -> bool:
+        """ Travel to and dock at a station. The market ID confirms that it is the right one.
+        @param mission: The station is the target of a mission, so the route can be plotted from the mission list.
+        @param dock_by_hand: Stop after dropping at the station and wait for the user to dock.
+        @param on_planet: The station is a port on a planet.
+        """
+        ap = self.ap
+        station = display_name(station)
+        for _ in range(MAX_TRAVEL_TRIES):
+            if self._docked_at(market_id):
+                return True
+
+            if ap.jn.ship_state()['cur_star_system'].upper() != system.upper():
+                self._step(f"Flying to the {system} system")
+                self._log(f"Targeting system {system}.")
+                plotted = False
+                if mission and self._use_mission_list:
+                    plotted = ap.galaxy_map.set_gal_map_destination_mission(ap, system)
+                    self._use_mission_list = plotted  # Do not lose time with it again if it does not work
+                    self._log("Route plotted from the mission list." if plotted
+                              else "Could not use the mission list, entering the system name instead.")
+                if not plotted and not ap.galaxy_map.set_gal_map_destination_text(ap, system, ap.jn.ship_state):
+                    ap.ship_control.goto_cockpit_view()
+                    continue
+                ap.keys.send('TargetNextRouteSystem')
+                if not ap.jump_to_system(ap.scrReg):
+                    raise AssistStop(f"Could not jump to {system}.")
+                if ap.jn.ship_state()['cur_star_system'].upper() != system.upper():
+                    continue
+
+            self._step(f"Selecting {station} as the target")
+            self._log(f"Targeting station {station}.")
+            if gal_bookmark > 0:
+                targeted = ap.galaxy_map.set_gal_map_dest_bookmark(
+                    ap, ap.config['Construction_GalBookmarkType'], gal_bookmark)
+            else:
+                current = (ap.status.get_cleaned_data() or {}).get('Destination_Name') or ''
+                # The status file keeps the name after the target is unlocked, but then there is no compass
+                logger.debug(f"Target on arrival: '{current}'")
+                # The ship's Supercruise Assist does not land on planets
+                targeted = ((not on_planet and ap.target_with_supercruise_assist(station))
+                            or (display_name(current).upper() == station.upper() and ap.have_destination(ap.scrReg))
+                            or ap.nav_panel.lock_destination(station))
+            if not targeted:
+                ap.ship_control.goto_cockpit_view()
+                continue
+
+            self._step(f"Flying to {station}" + ("" if dock_by_hand else " and docking"))
+            if on_planet:
+                try:
+                    PlanetLanding(ap).land(station)
+                except PlanetLandingError as e:
+                    # Do not try again on our own so close to a planet
+                    raise AssistStop(f"{e} Please take over.") from e
+                sleep(1)  # Allow the status file to update
+                continue
+            try:
+                ap.supercruise_to_station(ap.scrReg, station, do_docking=not dock_by_hand)
+            finally:
+                ap.sca_requested_for = ''
+            sleep(1)  # Allow the status file to update
+            if dock_by_hand and self._dropped_at(station):
+                self._wait_for_user_to_dock(station, market_id)
+
+        return self._docked_at(market_id)
+
+    def _dropped_at(self, station: str) -> bool:
+        """ Have we dropped from supercruise at the station, and not somewhere else? """
+        # The journal may be a few seconds late
+        return self._wait(lambda: display_name(
+            self.ap.jn.ship_state().get('SupercruiseDestinationDrop_type') or '').upper() == station.upper(), 10)
+
+    def _wait_for_user_to_dock(self, station: str, market_id: int):
+        self._step(f"Waiting for you to dock at {station} by hand")
+        self.ap.ap_ckb('log+vce', "Please dock by hand. The docking computer may hit this station.")
+        if not self._wait(lambda: self._docked_at(market_id), DOCK_BY_HAND_SECS):
+            raise AssistStop(f"You did not dock at {station} within {DOCK_BY_HAND_SECS // 60} minutes.")
+        self._log("Docked by hand, continuing. Please do not touch the controls.")
+        sleep(3)  # Wait for the station screen
+        self.ap.refuel_repair_rearm()
+
+    # --- Helpers ---
+
+    def _cargo(self) -> dict[str, int]:
+        """ Units in the hold by commodity, including limpets. """
+        parser = self.ap.waypoint.cargo_parser
+        parser.get_cargo_data()
+        counts = {}
+        for item in parser.get_items():
+            key = commodity_key(item['Name'])
+            counts[key] = counts.get(key, 0) + item['Count']
+        return counts
+
+    @staticmethod
+    def _wait(condition, timeout: float) -> bool:
+        for _ in range(int(timeout * 2)):
+            if condition():
+                return True
+            sleep(0.5)
+        return condition()

@@ -327,6 +327,7 @@ class EDJournal:
                     self.ship['star_class'] = log['StarClass']
 
             elif log_event == 'SupercruiseEntry' or log_event == 'FSDJump':
+                self.ship['interdicted'] = False  # We got away
                 self.ship['status'] = 'in_supercruise'
                 self.ship['sc_exit_body_type'] = ''
 
@@ -367,6 +368,11 @@ class EDJournal:
             elif log_event == 'DockingCancelled':
                 self.ship['status'] = 'in_space'
                 
+            elif (log_event == 'ReceiveText' and self.ship['status'] in ('dockinggranted', 'in_docking')
+                    and (log.get('Message') or '').startswith('$DockingFailed_')):
+                # The docking computer went too far from the station. There is no other event for this.
+                self.ship['status'] = 'in_space'
+
             elif log_event == 'Undocked':
                 self.ship['status'] = 'starting_undocking'
                 #self.ship['status'] = 'in_space'
