@@ -20,6 +20,7 @@ simple_localization/__pycache__/
 ocr_output/
 configs/construction.json
 configs/market_cache.json
+configs/nav_rows.json
 configs/ocr_calibration.json
 configs/ship_configs.json
 test/match/

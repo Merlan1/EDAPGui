@@ -268,6 +268,7 @@ class EDJournal:
             'fuel_percent': None,
             'is_scooping': False,
             'cur_star_system': "",
+            'arrived_by_jump': False,  # The last arrival in this place was a jump (not undocking etc.)
             'cur_station': "",
             'cur_station_type': "",
             'exp_station_type': StationType.Unknown,
@@ -357,6 +358,7 @@ class EDJournal:
                     self.ship['star_class'] = log['StarClass']
 
             elif log_event == 'SupercruiseEntry' or log_event == 'FSDJump':
+                self.ship['arrived_by_jump'] = log_event == 'FSDJump'
                 self.ship['interdicted'] = False  # We got away
                 self.ship['status'] = 'in_supercruise'
                 self.ship['sc_exit_body_type'] = ''
@@ -404,6 +406,7 @@ class EDJournal:
                 self.ship['status'] = 'in_space'
 
             elif log_event == 'Undocked':
+                self.ship['arrived_by_jump'] = False
                 self.ship['status'] = 'starting_undocking'
                 #self.ship['status'] = 'in_space'
 

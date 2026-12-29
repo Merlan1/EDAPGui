@@ -1035,6 +1035,11 @@ class ConstructionAssist:
                             or ap.nav_panel.lock_destination(station))
             if not targeted:
                 ap.ship_control.goto_cockpit_view()
+                if getattr(ap.nav_panel, 'not_in_list', False):
+                    # The game does not list stations on bodies that have not been scanned yet
+                    self._log(f"{station} is not in the navigation panel. If its body shows as 'Unexplored', "
+                              f"scanning the system with the FSS will add it.")
+                    return False
                 continue
 
             self._step(f"Flying to {station}" + ("" if dock_by_hand else " and docking"))

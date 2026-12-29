@@ -4111,11 +4111,15 @@ def delete_old_log_files():
     for filename in os.listdir(folder):
         file_path = os.path.join(folder, filename)
         if os.path.isfile(file_path):
-            if filename.endswith('.log'):
+            # The crash log is kept open by the app (see EDAPGui.py) and only changes on a crash
+            if filename.endswith('.log') and filename != 'autopilot-crash.log':
                 file_time = os.path.getmtime(file_path)
                 if file_time < current_time - day * n:
                     print(f"Deleting file: '{file_path}'")
-                    os.remove(file_path)
+                    try:
+                        os.remove(file_path)
+                    except OSError as e:  # E.g. open in another program
+                        print(f"Could not delete '{file_path}': {e}")
 
 
 def strfdelta(tdelta, fmt='{H:02}h {M:02}m {S:02.0f}s', inputtype='timedelta'):

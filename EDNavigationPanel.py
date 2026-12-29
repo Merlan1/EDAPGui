@@ -106,10 +106,16 @@ def rects_to_quadrilateral(rect_tlbr: Quad, rect_bltr: Quad) -> Quad:
     return q
 
 
+NAV_ROWS_FILE = './configs/nav_rows.json'  # Row of each destination in the list on arrival
+ROW_SLACK = 2  # Look this many rows above and below the remembered one
+
+
 class EDNavigationPanel:
     """ The Navigation (Left hand) Ship Status Panel. """
     def __init__(self, ed_ap, screen, keys, cb):
         self.popup_text = ''  # Last text read from the destination popup
+        self.not_in_list = False  # The last search went through the whole list without finding the destination
+        self._rows = self._load_rows()  # Row of each destination on arrival, by system, see find_destination_in_list()
         self.ap = ed_ap
         self.ocr = ed_ap.ocr
         self.screen = screen
@@ -430,29 +436,43 @@ class EDNavigationPanel:
         destination. The button name is checked first, as the button beside it unlocks the target.
         @return: True if the module is on. The button is not pressed if it would turn it off.
         """
+        return self._supercruise_assist_button(dst_name, on=True)
+
+    def disengage_supercruise_assist(self, dst_name) -> bool:
+        """ Turns off the ship's Supercruise Assist module, with the same button as engage_supercruise_assist().
+        @return: True if the module is off. The button is not pressed if it would turn it on.
+        """
+        return self._supercruise_assist_button(dst_name, on=False)
+
+    def _supercruise_assist_button(self, dst_name, on: bool) -> bool:
+        """ Press the Supercruise Assist button in the popup of the destination, if that turns the module on or off as
+        wanted. The button reads 'DEACTIVATE' while it is on. For a port on a planet it reads 'SUPERCRUISE ASSIST AND
+        ORBIT' when off and 'DEACTIVATE SUPERCRUISE ASSIST' when on.
+        @return: True if the module is as wanted now.
+        """
         res = self.show_navigation_tab()
         if not res:
             return False
 
-        pressed = False
+        done = False
         if self.find_destination_in_list(dst_name):
             self.keys.send("UI_Select")  # Open the popup
             sleep(1)
             for _ in range(4):
                 if self.is_popup_button("SUPERCRUISE ASSIST"):
-                    if "DEACTIVATE" in self.popup_text:
-                        logger.debug("Supercruise Assist is on already.")
-                        pressed = True
+                    if ("ACTIVATE" in self.popup_text) == on:  # OCR may drop the D of DEACTIVATE (seen)
+                        logger.debug(f"Supercruise Assist is {'on' if on else 'off'} already.")
+                        done = True
                         break
                     self.keys.send("UI_Select")
                     sleep(0.5)
-                    pressed = True
+                    done = True
                     break
                 self.keys.send("UI_Right")
                 sleep(0.3)
 
         self.hide_panel()
-        return pressed
+        return done
 
     def request_docking(self) -> bool:
         """ Try to request docking with OCR.
@@ -562,10 +582,34 @@ class EDNavigationPanel:
                 return True
         return False
 
+    def _row_key(self, dst_name) -> str:
+        system = self.ap.jn.ship_state().get('cur_star_system') or ''
+        return f"{system.upper()}|{dst_name.upper()}"
+
+    @staticmethod
+    def _load_rows() -> dict:
+        try:
+            with open(NAV_ROWS_FILE, encoding='utf-8') as f:
+                rows = json.load(f)
+            return rows if isinstance(rows, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _remember_row(self, key: str, row: int):
+        if not key or self._rows.get(key) == row:
+            return
+        self._rows[key] = row
+        try:
+            with open(NAV_ROWS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self._rows, f, indent=1)
+        except OSError as e:
+            logger.warning(f"Could not save the rows of the navigation panel: {e}")
+
     def find_destination_in_list(self, dst_name) -> bool:
         # tries is the number of rows to go through to find the item looking for
         # the Nav Panel should be filtered to reduce the number of rows in the list
         q_out = None
+        self.not_in_list = False
 
         if self.is_destination_near_cursor(dst_name):
             return True
@@ -575,6 +619,22 @@ class EDNavigationPanel:
         if not res:
             logger.debug(f"Unable to scroll to top of list.")
             return False
+
+        # The list is sorted by distance, and we arrive at the same place, so the row is about the same as last time
+        # Only after a jump: from elsewhere in the system the list is in another order
+        key = self._row_key(dst_name) if self.ap.jn.ship_state().get('arrived_by_jump') else None
+        row = self._rows.get(key) if key else None
+        if row is not None:
+            skip = max(0, row - ROW_SLACK)
+            if skip:
+                self.keys.send("UI_Down", repeat=skip, repeat_delay=0.3)  # Faster presses get lost (seen: 6 of 15)
+            if self.is_destination_near_cursor(dst_name, rows=2 * ROW_SLACK + 1):
+                logger.debug(f"Found '{dst_name}' near row {row}, where it was before.")
+                return True
+            res = self.scroll_to_top_of_list()
+            if not res:
+                return False
+        row_no = 0  # Of the highlighted item, from the top
 
         y_last = -1
         unreadable = 0
@@ -595,6 +655,7 @@ class EDNavigationPanel:
             # Check if end of list.
             if img_selected is None and in_list:
                 logger.debug(f"Off end of list. Did not find '{dst_name}' in list.")
+                self.not_in_list = True
                 return False
 
             if img_selected is None:
@@ -604,6 +665,7 @@ class EDNavigationPanel:
                 if unreadable >= 5:
                     return False
                 self.keys.send("UI_Down")
+                row_no += 1
                 continue
 
             if self.ap.debug_overlay:
@@ -626,8 +688,10 @@ class EDNavigationPanel:
 
             # Check if this item is above the last item (we cycled to top). The quad is a percent decimal (0.0 - 1.0).
             if quad.top < y_last - 0.1:
+                row_no = 0
                 if wrapped:
                     logger.debug(f"Cycled back to top. Did not find '{dst_name}' in list.")
+                    self.not_in_list = True
                     return False
                 wrapped = True
             y_last = quad.top
@@ -645,6 +709,7 @@ class EDNavigationPanel:
                 last_row = row
                 if (wrapped and row == first_row) or first_row_count > 3 or same_row_count > 40:
                     logger.debug(f"Back at the first row. Did not find '{dst_name}' in list.")
+                    self.not_in_list = True
                     return False
 
                 sim = self.ocr.string_similarity(f"['{dst_name.upper()}']", str(ocr_textlist))
@@ -658,11 +723,13 @@ class EDNavigationPanel:
                 logger.debug(f"List item {ocr_textlist} matches '{dst_name}' {round(sim, 2)} (need {sim_match})")
                 #print(f"Similarity of ['{dst_name.upper()}'] and {str(ocr_textlist)} is {sim}")
                 if sim > sim_match:
-                    logger.debug(f"Found '{dst_name}' in list.")
+                    logger.debug(f"Found '{dst_name}' in list, row {row_no}.")
+                    self._remember_row(key, row_no)
                     return True
                 else:
                     in_list = True
                     self.keys.send("UI_Down")  # up to next item
+                    row_no += 1
 
 
 def dummy_cb(msg, body=None):
