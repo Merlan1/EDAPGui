@@ -23,6 +23,25 @@ Author: Stumpii
 """
 
 
+def match_commodity_name(text: str, names: list[str]) -> str:
+    """ Match the OCR text of the selected commodity (upper case, no spaces) to one of the names.
+    Long names wrap onto two lines in the panel on the right, and only the first line is read (e.g. 'MEDICALDIAGNOSTIC'
+    for Medical Diagnostic Equipment). So the text is also compared with the start of each name. On a tie a match of the
+    whole name wins, so 'PLATINUM' stays Platinum and not Platinum Alloy.
+    @return: The best name, or an empty string if none is close enough.
+    """
+    def score(name: str) -> tuple[float, float]:
+        full = name.upper().replace(' ', '')
+        whole = SequenceMatcher(None, full, text).ratio()
+        start = SequenceMatcher(None, full[:len(text)], text).ratio() if 10 <= len(text) < len(full) else 0
+        return max(whole, start), whole
+    scores = {n: score(n) for n in names}
+    best = max(scores, key=scores.get, default='')
+    best_score = scores.get(best, (0, 0))[0]
+    logger.debug(f"Selected commodity reads '{text}', best match '{best}' {best_score:.2f}")
+    return best if best_score >= 0.8 else ''
+
+
 class EDStationServicesInShip:
     """ Handles Station Services In Ship. """
     def __init__(self, ed_ap, screen, keys, cb):
@@ -262,10 +281,7 @@ class CommoditiesMarket:
         @return: One of the names, or an empty string if it cannot be read.
         """
         text = self.read_market_text(1372, 200, 1825, 237)
-        scores = {n: SequenceMatcher(None, n.upper().replace(' ', ''), text).ratio() for n in names}
-        best = max(scores, key=scores.get, default='')
-        logger.debug(f"Selected commodity reads '{text}', best match '{best}' {scores.get(best, 0):.2f}")
-        return best if scores.get(best, 0) >= 0.8 else ''
+        return match_commodity_name(text, names)
 
     def select_commodity(self, keys, name: str, index: int, names: list[str]) -> bool:
         """ Highlight a commodity in the list and check on screen that it is the right one.

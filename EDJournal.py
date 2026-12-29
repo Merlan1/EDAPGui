@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import json
 import os
 from enum import Enum
@@ -140,6 +141,31 @@ def check_sco_fsd(modules: list[dict[str, any]] | None) -> bool:
     return False
 
 
+def get_loaded_jump_range(loadout: dict[str, any]) -> float | None:
+    """ How far the ship can jump in ly with a full hold and a full tank. None if unknown.
+    The game only reports the range without cargo. Without the fixed bonus of a Guardian FSD Booster, the range is
+    inversely proportional to the mass.
+    """
+    # Most fuel an FSD uses for one jump, by size. This much is in the tank for the range reported by the game.
+    max_fuel = {2: 0.9, 3: 1.8, 4: 3.0, 5: 5.0, 6: 8.0, 7: 12.8}
+    boosters = {1: 4.0, 2: 6.0, 3: 7.75, 4: 9.25, 5: 10.5}
+    fuel, bonus = None, 0.0
+    try:
+        for module in loadout['Modules']:
+            size = re.search(r'_size(\d)', module['Item'].lower())
+            if size and module['Slot'] == "FrameShiftDrive":
+                fuel = max_fuel.get(int(size[1]), 10.0)  # A small part of the mass, so a guess will do
+            elif size and 'guardianfsdbooster' in module['Item'].lower() and module.get('On', True):
+                bonus = boosters.get(int(size[1]), 0.0)
+        if fuel is None:
+            return None
+        empty = loadout['UnladenMass']
+        loaded = empty + loadout['CargoCapacity'] + loadout['FuelCapacity']['Main']
+        return round((loadout['MaxJumpRange'] - bonus) * (empty + fuel) / loaded + bonus, 2)
+    except (KeyError, TypeError):
+        return None
+
+
 def check_supercruise_assist(modules: list[dict[str, any]] | None) -> bool:
     """ Gets whether the ship has a Supercruise Assist (SCA) module.
     """
@@ -246,9 +272,11 @@ class EDJournal:
             'cur_station_type': "",
             'exp_station_type': StationType.Unknown,
             'cargo_capacity': None,
+            'loaded_jump_range': None,
             'ship_size': None,
             'has_fuel_scoop': None,
             'sc_exit_body_type': '',
+            'sc_start_jumps': 0,  # StartJump events to supercruise: the countdown began, so the FSD is lined up
             'SupercruiseDestinationDrop_type': None,
             'has_adv_dock_comp': None,
             'has_std_dock_comp': None,
@@ -322,6 +350,8 @@ class EDJournal:
 
             elif log_event == 'StartJump':
                 self.ship['status'] = str('starting_'+log['JumpType']).lower()
+                if log['JumpType'] == 'Supercruise':
+                    self.ship['sc_start_jumps'] += 1
                 self.ship['SupercruiseDestinationDrop_type'] = None
                 if log['JumpType'] == 'Hyperspace':
                     self.ship['star_class'] = log['StarClass']
@@ -448,6 +478,7 @@ class EDJournal:
                 self.ship['type'] = log['Ship'].lower()
                 self.ship['ship_size'] = get_ship_size(log['Ship'])
                 self.ship['cargo_capacity'] = log['CargoCapacity']
+                self.ship['loaded_jump_range'] = get_loaded_jump_range(log)
                 self.ship['has_fuel_scoop'] = check_fuel_scoop(log['Modules'])
                 self.ship['has_adv_dock_comp'] = check_adv_docking_computer(log['Modules'])
                 self.ship['has_std_dock_comp'] = check_std_docking_computer(log['Modules'])

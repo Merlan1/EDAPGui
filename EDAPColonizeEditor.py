@@ -8,9 +8,11 @@ import threading
 import time
 from typing import TypedDict
 
-from ConstructionAssist import MarketSearchError, get_needs, rank_markets
+from ConstructionAssist import MARKET_SOURCES, MarketSearchError, commodity_key, get_needs
 from EDlogger import logger
 from FleetCarrierMonitorDataParser import FleetCarrierMonitorDataParser, FleetCarrierCargo
+
+CHECK_QUESTION_SECS = 30  # Time to answer before the assist starts without checks
 
 
 class ResourcesRequired(TypedDict):
@@ -120,6 +122,7 @@ class ColonizeEditorTab:
     def __init__(self, ed_ap, cb, assist_var=None, assist_command=None):
         self.ap = ed_ap
         self.ap_ckb = cb
+        self._preparing = False  # Looking for markets or asking before the assist starts
         self.assist_var = assist_var  # Construction Assist checkbox state
         self.assist_command = assist_command  # Called when the checkbox is clicked
         self.assist_settings = {}
@@ -210,11 +213,12 @@ class ColonizeEditorTab:
         frame.columnconfigure([1, 3], weight=1)
 
         fields = [("Search near system (blank = site)", "Construction_SearchSystem"),
-                  ("Max distance (ly)", "Construction_MaxDistance"),
+                  ("Max distance if over 1 jump (ly)", "Construction_MaxDistance"),
                   ("Max distance from star (ls)", "Construction_MaxArrivalLS"),
                   ("Max age of market data (days)", "Construction_MaxDaysAgo"),
                   ("Site's Galaxy Map bookmark type", "Construction_GalBookmarkType"),
-                  ("Bookmark number (0 = use Nav Panel)", "Construction_GalBookmarkNumber")]
+                  ("Bookmark number (0 = use Nav Panel)", "Construction_GalBookmarkNumber"),
+                  ("Exclude stations (comma-separated)", "Construction_ExcludeStations")]
         for i, (text, key) in enumerate(fields):
             var = tk.StringVar(value=str(self.ap.config[key]))
             self.assist_settings[key] = var
@@ -231,16 +235,22 @@ class ColonizeEditorTab:
         buttons.grid(row=3, column=0, columnspan=4, sticky="ew", pady=5)
         self.find_button = ttk.Button(buttons, text="Find Markets", command=self.find_markets)
         self.find_button.pack(side="left", padx=5)
+        self.market_source_var = tk.StringVar(value=f"{self.ap.config['Construction_MarketSource']} first")
+        source = ttk.Combobox(buttons, textvariable=self.market_source_var, state="readonly", width=11,
+                              values=[f"{name} first" for name in MARKET_SOURCES])
+        source.bind("<<ComboboxSelected>>", lambda event: self.apply_assist_options())
+        source.pack(side="left", padx=5)
         ttk.Checkbutton(buttons, text="Construction Assist", variable=self.assist_var,
                         command=self.assist_command).pack(side="left", padx=5)
+        self.avoid_dodec_var = tk.BooleanVar(value=bool(self.ap.config["Construction_AvoidDodec"]))
+        ttk.Checkbutton(buttons, text="Avoid Dodecs", variable=self.avoid_dodec_var,
+                        command=self.apply_assist_options).pack(side="left", padx=5)
         self.dock_by_hand_var = tk.BooleanVar(value=bool(self.ap.config["Construction_DockByHand"]))
-        ttk.Checkbutton(buttons, text="I dock at Dodec stations by hand", variable=self.dock_by_hand_var,
+        ttk.Checkbutton(buttons, text="Dock at Dodecs by hand", variable=self.dock_by_hand_var,
                         command=self.apply_assist_options).pack(side="left", padx=5)
         self.planet_ports_var = tk.BooleanVar(value=bool(self.ap.config["Construction_PlanetPorts"]))
         ttk.Checkbutton(buttons, text="Planetary ports (experimental)", variable=self.planet_ports_var,
                         command=self.apply_assist_options).pack(side="left", padx=5)
-        self.assist_status = ttk.Label(buttons, text="")
-        self.assist_status.pack(side="left", padx=5)
 
         columns = {"station": ("Market", 150), "system": ("System", 150), "distance": ("ly", 40),
                    "arrival": ("ls", 50), "units": ("Units", 50), "goods": ("To buy there", 250)}
@@ -250,6 +260,8 @@ class ColonizeEditorTab:
         self.markets_frame = ttk.Frame(self.assist_views, padding=(5, 5))
         self.assist_views.add(self.progress_frame, text="Progress")
         self.assist_views.add(self.markets_frame, text="Markets")
+        self.assist_status = ttk.Label(frame, text="")  # In the free space next to the tabs
+        self.assist_status.place(in_=self.assist_views, relx=1.0, x=-10, y=12, anchor="ne")
         self.create_assist_progress(self.progress_frame)
 
         self.markets_tree = ttk.Treeview(self.markets_frame, columns=list(columns), show="headings", height=8)
@@ -297,23 +309,35 @@ class ColonizeEditorTab:
 
             now = time.time()
             left = sum(p.needs.values())
+            reach = sum(p.reachable().values())
             needs = sorted(p.needs.items(), key=lambda x: -x[1])
             secs_left = p.secs_left()
+
+            def loads(units):
+                return -(-units // p.capacity)
+            # Without planetary ports some goods cannot be bought at all: say how much of the rest is possible
+            some = f" without planetary ports" if reach < left else ""
             if not needs:
                 time_left = "-"
+            elif reach == 0:
+                time_left = "Only planetary ports sell what is left"
             elif secs_left is None:
                 time_left = "Shown after the first delivery"
             else:
                 mins = round(secs_left / 60)
-                time_left = f"About {mins // 60} h {mins % 60:02} min without breaks, at the pace of this run"
+                time_left = (f"About {mins // 60} h {mins % 60:02} min without breaks, at the pace of this run" +
+                             (f", for the {loads(reach):,} loads possible{some}" if some and p.capacity else ""))
             texts = {
                 "Now": f"{p.step} ({minutes(now - p.step_since)})" if p.running
                 else f"{p.result} Last step: {p.step}",
                 "Trip": p.trip or "-",
                 "Hold": p.hold or "-",
                 "Site": f"{p.site}, {p.percent:.1f}% complete" if p.site else "-",
-                "Still needed": (f"{left:,} t, about {-(-left // p.capacity):,} loads: " if p.capacity else "") +
-                ", ".join(f"{p.names.get(key, key)} {qty:,}" for key, qty in needs) if needs else "-",
+                "Still needed": (f"{left:,} t, about {loads(left):,} loads" +
+                                 (f", {loads(reach):,} of them possible{some}" if some else "") + ": "
+                                 if p.capacity else "") +
+                ", ".join(f"{p.names.get(key, key)} {qty:,}" + (" (planetary ports only)" if key not in p.reachable() else "")
+                          for key, qty in needs) if needs else "-",
                 "Time left": time_left,
                 "This run": f"{p.deliveries} deliveries, {p.delivered:,} t, "
                             f"{minutes((now if p.running else p.ended) - p.started)} min",
@@ -321,6 +345,8 @@ class ColonizeEditorTab:
             for name, text in texts.items():
                 if self.progress_vars[name].get() != text:
                     self.progress_vars[name].set(text)
+            if p.running and p.source and self.assist_status.cget("text") != p.source:
+                self.assist_status.config(text=p.source)
 
         new = [entry for entry in list(self.ap.construction.activity) if entry[0] > self._last_activity]
         if new:
@@ -336,6 +362,10 @@ class ColonizeEditorTab:
 
     def apply_assist_options(self):
         """ Takes effect at the next market search, also while the assist is running. """
+        source = self.market_source_var.get().split()[0]
+        if source in MARKET_SOURCES:
+            self.ap.config["Construction_MarketSource"] = source
+        self.ap.config["Construction_AvoidDodec"] = self.avoid_dodec_var.get()
         self.ap.config["Construction_DockByHand"] = self.dock_by_hand_var.get()
         self.ap.config["Construction_PlanetPorts"] = self.planet_ports_var.get()
 
@@ -386,9 +416,93 @@ class ColonizeEditorTab:
         if not self.apply_assist_settings():
             return None
         site = self.get_assist_site()
-        if site:
-            self.assist_views.select(self.progress_frame)
-        return site['MarketID'] if site else None
+        if not site or self._preparing:
+            return None
+        self.assist_views.select(self.progress_frame)
+        self._preparing = True
+        try:
+            self.ap.construction.allow_checks = self.ask_to_check_markets(site)
+        finally:
+            self._preparing = False
+        if not self.assist_var.get():  # Stopped in the meantime
+            self.show_assist_status("")
+            return None
+        return site['MarketID']
+
+    def ask_to_check_markets(self, site: dict) -> bool:
+        """ If stations with old market data may have what is needed, ask the user if we may fly there in this run. """
+        needs = get_needs(site)
+        if not needs:
+            return False
+
+        found, finished = [], threading.Event()
+
+        def search():
+            try:
+                found.extend(self.ap.construction.markets_to_check(site['SystemName'], needs))
+            except Exception as e:  # The assist searches again, and reports it
+                logger.warning(f"Could not look for stations to check: {e}")
+            finished.set()
+
+        self.assist_status.config(text="Looking for stations with old market data...")
+        threading.Thread(target=search, daemon=True).start()
+        done = tk.BooleanVar(master=self.frame, value=False)
+
+        def check_search():
+            if finished.is_set() or not self.assist_var.get():
+                done.set(True)
+            else:
+                self.frame.after(100, check_search)
+        check_search()
+        if not done.get():
+            self.frame.wait_variable(done)
+        self.assist_status.config(text="")
+        if not found or not self.assist_var.get():
+            return False
+        allowed = self.show_check_question(found[:5])
+        self.ap_ckb('log', "Checks of stations with old market data are " +
+                    ("allowed for this run." if allowed else "not allowed for this run."))
+        return allowed
+
+    def show_check_question(self, found: list) -> bool:
+        """ Ask if we may check these stations. No answer means no, so that an unattended start does not wait. """
+        answer = []
+        dialog = tk.Toplevel(self.frame)
+        dialog.title("Check stations with old market data?")
+        dialog.attributes("-topmost", True)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=(15, 10))
+        body.pack(fill="both", expand=True)
+        names = {commodity_key(i['Name']): i.get('Name_Localised') or commodity_key(i['Name'])
+                 for i in (self.get_assist_site() or {}).get('ResourcesRequired', [])}
+        lines = [f"{m.station}, {m.system}\n    {m.distance:.1f} ly, data is {m.days:.0f} days old: " +
+                 ", ".join(names.get(key, key) for key in m.stock) for m, _ in found]
+        ttk.Label(body, justify="left", text="These stations may have what is needed, but their market data is old:\n\n" +
+                  "\n".join(lines) + "\n\nMay EDAP fly there first to check them? If they have the goods, it buys "
+                  "them.\nAt worst, a trip is wasted. Dodecs are used if the checks fail.").pack(anchor="w")
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(10, 0))
+
+        def close(value):
+            answer.append(value)
+            dialog.destroy()
+        ttk.Button(buttons, text="Yes, check them", command=lambda: close(True)).pack(side="left", padx=5)
+        no_button = ttk.Button(buttons, command=lambda: close(False))
+        no_button.pack(side="left", padx=5)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: close(False))
+        end = time.time() + CHECK_QUESTION_SECS
+
+        def count_down():
+            left = end - time.time()
+            if left <= 0 or not self.assist_var.get():
+                close(False)
+                return
+            no_button.config(text=f"No ({left:.0f})")
+            dialog.after(200, count_down)
+        count_down()
+        if dialog.winfo_exists():
+            self.frame.wait_window(dialog)
+        return bool(answer and answer[0])
 
     def find_markets(self):
         """ Search for markets in the background, so the window stays responsive. """
@@ -410,7 +524,7 @@ class ColonizeEditorTab:
             try:
                 markets = self.ap.construction.find_markets(site['SystemName'], needs)
                 free = self.ap.jn.ship_state()['cargo_capacity'] or 0
-                self._market_search = (rank_markets(markets, needs, free), None)
+                self._market_search = (self.ap.construction.rank(markets, needs, free, suggest=True), None)
             except MarketSearchError as e:
                 self._market_search = ([], str(e))
             except Exception as e:
@@ -432,9 +546,12 @@ class ColonizeEditorTab:
         self.markets_tree.delete(*self.markets_tree.get_children())
         for market, plan in ranked[:50]:
             self.markets_tree.insert('', 'end', values=(
-                market.station, market.system, round(market.distance), round(market.arrival), sum(plan.values()),
+                market.station + (f" (to check, {market.days:.0f} days old)" if market.old else ""), market.system, round(market.distance), round(market.arrival), sum(plan.values()),
                 ", ".join(f"{qty} {key}" for key, qty in plan.items())))
-        self.show_assist_status(error or f"{len(ranked)} markets found.")
+        jump = self.ap.construction.jump_range()
+        near = sum(market.distance <= jump for market, _ in ranked)
+        text = f"{len(ranked)} found, {near} within one jump ({jump:.1f} ly). {self.ap.construction.source_text()}"
+        self.show_assist_status(error or text)
 
     def create_commodity_list(self, parent):
         frame = ttk.Frame(parent)

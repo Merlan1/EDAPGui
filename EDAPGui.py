@@ -549,13 +549,18 @@ class APGui:
     def start_construction_assist(self) -> bool:
         """ Start hauling to the construction site selected in the Colonization tab. """
         logger.debug("Entered: start_construction_assist")
-        if (self.SWP_A_running or
-                any(self.checkboxvar[field].get() for field in self.lab_ck)):
-            self.log_msg("Stop the other assists before starting Construction Assist.")
+        def other_assist_running():
+            if self.SWP_A_running or any(self.checkboxvar[field].get() for field in self.lab_ck):
+                self.log_msg("Stop the other assists before starting Construction Assist.")
+                return True
+            return False
+
+        if other_assist_running():
             return False
 
         market_id = self.colonize_tab.prepare_construction_assist()
-        if market_id is None:
+        # That may have taken a while to ask the user
+        if market_id is None or other_assist_running():
             return False
 
         self.ed_ap.set_construction_assist(market_id, True)

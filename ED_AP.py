@@ -103,6 +103,15 @@ class JumpStarted(Exception):
     """ The hyperspace jump started while we were still aligning. """
 
 
+PLANET_DANGER_SECS = 30  # Near a planet, turn away if the ground is closer than this at our speed (or the path hits it)
+CLIMB_OUT_DEG = 30  # Turning away from a planet is done when we climb at least this steeply
+ENTER_SC_MIN_CLIMB = 10  # Near a planet, only enter supercruise when climbing at least this steeply
+ESCAPE_VECTOR_AFTER = 15  # s of charging without the countdown (StartJump) to supercruise starting
+ESCAPE_VECTOR_SECS = 120  # Give up lining up with a star's escape vector after this
+PLANET_DETOUR_SECS = 40  # How long to fly past the side of a planet that hides the station
+PLANET_GROUND_SECS = 10  # While steering to a station, turn away if we reach the ground sooner than this
+MAX_PLANET_DETOURS = 3
+
 class EDAutopilot:
 
     def __init__(self, cb, do_thread=True):
@@ -2089,10 +2098,11 @@ class EDAutopilot:
         if not self.status.wait_for_flag_on(FlagsFsdCharging, 5):
             logger.warning('FSD is not charging yet.')  # jump() tries again
 
-    def _fresh_position(self, timeout: float = 3) -> dict | None:
-        """ Wait for the next position in the status file. None if we are not in supercruise near a planet. """
+    def _fresh_position(self, timeout: float = 3, normal_space: bool = False) -> dict | None:
+        """ Wait for the next position in the status file. None if we are not in supercruise near a planet.
+        @param normal_space: Also in normal space. """
         last, end = None, time.time() + timeout
-        while self.status.get_flag(FlagsHasLatLong) and self.status.get_flag(FlagsSupercruise):
+        while self.status.get_flag(FlagsHasLatLong) and (normal_space or self.status.get_flag(FlagsSupercruise)):
             data = self.status.get_cleaned_data() or {}
             if any(data.get(key) is None for key in ('Latitude', 'Longitude', 'Altitude', 'PlanetRadius')):
                 return None
@@ -2105,13 +2115,21 @@ class EDAutopilot:
             sleep(0.2)
         return None
 
-    def _planet_ahead(self) -> tuple[bool, float]:
+    def _planet_ahead(self, normal_space: bool = False) -> tuple[bool, float]:
         """ Will we hit the planet if we fly straight on? Needs two positions, so this takes about 2 s near a planet.
+        @param normal_space: Also in normal space, not only in supercruise.
         @return: Whether we will hit it, and the seconds until we reach the ground at this speed. """
-        a = self._fresh_position()
-        b = self._fresh_position() if a else None
+        path = self._planet_path(normal_space)
+        return (False, math.inf) if path is None else (path['hit'], path['ground'])
+
+    def _planet_path(self, normal_space: bool = True) -> dict | None:
+        """ How we fly relative to the planet, from two positions. Takes about 2 s.
+        @return: 'speed' (m/s), 'climb' (deg, negative when sinking), 'ground' (s until the ground at this rate),
+        'hit' (the straight path meets the planet) and 'altitude' (m). None without positions or when hardly moving. """
+        a = self._fresh_position(normal_space=normal_space)
+        b = self._fresh_position(normal_space=normal_space) if a else None
         if not b:
-            return False, math.inf
+            return None
 
         def xyz(pos):
             lat, lon = radians(pos['Latitude']), radians(pos['Longitude'])
@@ -2121,21 +2139,51 @@ class EDAutopilot:
         p, q = xyz(a), xyz(b)
         length = math.dist(p, q)
         if length < 50:
-            return False, math.inf
+            return None
         # How far we still fly until we are closest to the centre of the planet, and how close that is
         to_closest = -sum(y * (y - x) for x, y in zip(p, q)) / length
         closest = math.sqrt(max(0.0, sum(y * y for y in q) - to_closest ** 2))
         hit = to_closest > 0 and closest < b['PlanetRadius'] * 1.02
         secs = max(1.0, (b['timestamp'] - a['timestamp']).total_seconds())
         sinking = (a['Altitude'] - b['Altitude']) / secs
-        return hit, b['Altitude'] / sinking if sinking > 0 else math.inf
+        climb = math.degrees(math.asin(max(-1.0, min(1.0, -sinking * secs / length))))
+        return {'speed': length / secs, 'climb': climb, 'hit': hit, 'altitude': b['Altitude'],
+                'ground': b['Altitude'] / sinking if sinking > 0 else math.inf}
+
+    @staticmethod
+    def _planet_danger(path: dict | None) -> bool:
+        """ Are we about to fly into the planet? """
+        return path is not None and (path['hit'] or path['ground'] < PLANET_DANGER_SECS)
+
+    def _climb_out(self) -> bool:
+        """ Turn until we climb away from the planet at CLIMB_OUT_DEG or more, in supercruise or normal space. The
+        ship's attitude is unknown, so measure after each turn, and turn the other way if it made things worse.
+        @return: True if we climb, or have left the planet's zone. """
+        sign, last = 1, None
+        for _ in range(8):
+            path = self._planet_path()
+            if path is None:
+                if not self.status.get_flag(FlagsHasLatLong):
+                    return True
+                sleep(1)  # Too slow to measure, e.g. just after a drop
+                continue
+            logger.debug(f"Planet: altitude {path['altitude'] / 1000:.0f} km, speed {path['speed'] / 1000:.1f} km/s, "
+                         f"climb {path['climb']:.0f} deg, ground in {path['ground']:.0f} s, hit: {path['hit']}")
+            if path['climb'] >= CLIMB_OUT_DEG and not path['hit']:
+                return True
+            if last is not None and path['climb'] < last - 5:
+                sign = -sign  # That turn made it worse, so we are upside down
+            last = path['climb']
+            self.ship_control.pitch_up_down(sign * min(110.0, max(20.0, CLIMB_OUT_DEG + 15 - path['climb'])))
+        logger.warning('Could not climb away from the planet')
+        return False
 
     def _check_planet_ahead(self, off: CompassTargetOffset | None = None, aligned: bool = False):
         """ Raise PlanetAhead if a planet is between us and the target. While we are still turning, a planet ahead does
         not matter, unless we are about to reach it. """
         if not self._avoid_planets or not self.status.get_flag(FlagsHasLatLong):
             return
-        hit, secs = self._planet_ahead()
+        hit, secs = self._planet_ahead(normal_space=True)
         aligned = aligned or (off is not None and abs(off['pit']) < 15 and abs(off['yaw']) < 15)
         if hit and (aligned or secs < 20):
             logger.debug(f'Planet ahead, {secs:.0f} s to the ground, aligned: {aligned}')
@@ -2168,6 +2216,10 @@ class EDAutopilot:
             else:
                 logger.error('align() not in sc or space')
                 raise Exception('align() not in sc or space')
+
+        if (self._avoid_planets and not self.status.get_flag(FlagsSupercruise)
+                and self.status.get_flag(FlagsHasLatLong)):
+            self._climb_from_planet()  # A jump from here charges at full throttle
 
         self.sun_avoid(scr_reg, scooping=False)
 
@@ -2450,6 +2502,9 @@ class EDAutopilot:
         logger.debug('position')
         add_time = 12
 
+        self._lined_up_on_arrival = False
+        if self._turned_from_planet() or self._line_up_on_arrival(scr_reg):
+            return True
         self.set_throttle_100()
 
         self.vce.say("Passing star")
@@ -2459,7 +2514,8 @@ class EDAutopilot:
         if self.config["EnableRandomness"]:
             pause_time = pause_time+random.randint(0, 3)
         # need time to get away from the Sun so heat will dissipate before we use FSD
-        sleep(pause_time)
+        if not self._fly_on(pause_time):
+            return True
 
         if self.config["ElwScannerEnable"]:
             self.fss_detect_elw(scr_reg)
@@ -2467,11 +2523,71 @@ class EDAutopilot:
                 sleep(random.randint(0, 3))
             sleep(3)
         else:
-            sleep(5)  # since not doing FSS, need to give a little more time to get away from Sun, for heat
+            # since not doing FSS, need to give a little more time to get away from Sun, for heat
+            if not self._fly_on(5):
+                return True
 
         self.vce.say("Maneuvering")
 
         logger.debug('position=complete')
+        return True
+
+    # The station that Construction Assist flies to, and whether position() has already turned us towards it
+    arrival_station = ''
+    _lined_up_on_arrival = False
+
+    def _line_up_on_arrival(self, scr_reg) -> bool:
+        """ If the station we fly to is already the target when we arrive, i.e. with a route from the mission list, turn
+        towards it right away. Flying on to pass the star often takes us away from it.
+        @return: True if we point at the station and the star is not in the way. """
+        if (not self.construction_assist_enabled or not self.arrival_station or self.jn.ship_state()['target']
+                or not self.status.get_flag(FlagsSupercruise)):
+            return False
+        current = display_name((self.status.get_cleaned_data() or {}).get('Destination_Name') or '')
+        if current.upper() != self.arrival_station.upper():
+            return False
+        self.set_throttle_50()  # We turn fastest with this
+        if self.look_for_target() is None:
+            return False  # The name stays in the status file after a target is unlocked
+        self.ap_ckb('log', 'The station is already the target, turning towards it.')
+        aligned = self.compass_align(scr_reg)
+        if self.is_sun_dead_ahead(scr_reg):
+            self.ap_ckb('log', 'The star is in the way, flying past it first.')
+            self.sun_avoid(scr_reg, scooping=False)
+            self.ship_control.pitch_up_down(20)
+            return False
+        self._lined_up_on_arrival = bool(aligned)
+        return self._lined_up_on_arrival
+
+    def _turned_from_planet(self) -> bool:
+        """ With Construction Assist, turn away if we are about to fly into a planet. A bright planet can be mistaken
+        for the star, i.e. after leaving a station that orbits it.
+        @return: Whether we had to turn away. We have then flown on for a while as well. """
+        if not self.construction_assist_enabled or not self.status.get_flag(FlagsHasLatLong):
+            return False
+        if not self.status.get_flag(FlagsSupercruise) and not self.status.get_flag(FlagsDocked):
+            # Coming in fast, we are dropped before we can measure anything
+            logger.debug('Dropped near a planet while flying on')
+            self._turn_away_from_planet()
+            return True
+        path = self._planet_path(normal_space=False)
+        if not self._planet_danger(path):
+            return False
+        logger.debug(f"Planet ahead while flying on, {path['ground']:.0f} s to the ground, hit: {path['hit']}")
+        self.ap_ckb('log+vce', 'A planet is in the way. Flying around it.')
+        self._turn_away_from_planet()
+        return True
+
+    def _fly_on(self, secs: float) -> bool:
+        """ Fly straight on for some time. False if a planet was in the way and we turned away from it. """
+        if not self.construction_assist_enabled:
+            sleep(secs)
+            return True
+        end = time.time() + secs
+        while time.time() < end:
+            if self._turned_from_planet():
+                return False
+            sleep(min(0.5, max(0.0, end - time.time())))
         return True
 
     def _wait_for_jump(self, timeout: float) -> bool:
@@ -2502,23 +2618,71 @@ class EDAutopilot:
         self.mnvr_to_target(scr_reg)
 
     def _turn_away_from_planet(self):
-        """ Turn away from the planet ahead of us and fly on, until we are no longer near it. """
-        in_supercruise = self.status.get_flag(FlagsSupercruise)
-        self.set_throttle_50()
-        self.ship_control.pitch_up_down(110)  # The planet is ahead, so this takes us past and away from it
-        for _ in range(3):  # If we were upside down, we still sink towards it
-            if self._planet_ahead()[1] == math.inf:
+        """ We fly towards the planet. Slow down, turn until we climb, and fly on until we have left its zone. If we
+        are dropped from supercruise, climb in normal space during the cooldown, and only then return to supercruise.
+        """
+        if self.status.get_flag(FlagsSupercruise):
+            self.set_throttle_0()  # From hundreds of km/s to about 30 km/s in about 12 s
+        self._climb_out()
+        for _ in range(3):
+            if self.status.get_flag(FlagsSupercruise):
+                if self._leave_planet_zone():
+                    break
+            elif self.status.get_flag(FlagsHasLatLong):
+                self._recover_after_drop()
+            else:
                 break
-            self.ship_control.pitch_up_down(60)
-        in_supercruise = in_supercruise and self.status.get_flag(FlagsSupercruise)
-        if not in_supercruise:
-            # We came too close and were dropped
-            self.status.wait_for_flag_off(FlagsFsdCooldown, 60)
-            self.sc_engage(True)
-            self.stop_sco_monitoring()  # As in jump()
-        self.set_throttle_100()
-        self.status.wait_for_flag_off(FlagsHasLatLong, 60)
-        sleep(20)
+        if self.status.get_flag(FlagsSupercruise) and not self.status.get_flag(FlagsHasLatLong):
+            # Away from the planet and climbing: get far enough that it is no longer in the way when we line up again
+            self.set_throttle_100()
+            sleep(20)
+
+    def _recover_after_drop(self):
+        """ Dropped from supercruise near the planet. We cannot return to supercruise for about 40 s anyway, so climb
+        away in normal space first. Full throttle towards it would take us into the ground. """
+        self.ap_ckb('log+vce', 'Dropped near the planet. Climbing before supercruise.')
+        self._climb_from_planet()
+        self.status.wait_for_flag_off(FlagsFsdCooldown, 60)
+        self.sc_engage(False)  # Climbs first if needed, see _climb_from_planet()
+        self.stop_sco_monitoring()  # As in jump()
+
+    def _leave_planet_zone(self, timeout: float = 120) -> bool:
+        """ In supercruise, fly on at 50% until the planet's zone is left, turning away again if we sink.
+        @return: False if we were dropped meanwhile. """
+        self.set_throttle_50()
+        end = time.time() + timeout
+        while self.status.get_flag(FlagsHasLatLong) and time.time() < end:
+            if not self.status.get_flag(FlagsSupercruise):
+                return False
+            path = self._planet_path(normal_space=False)
+            if path is not None and (self._planet_danger(path) or path['climb'] < 0):
+                self.set_throttle_0()
+                self._climb_out()
+                self.set_throttle_50()
+        return True
+
+    def _climb_from_planet(self):
+        """ In normal space near a planet, make sure we climb away from it. Supercruise near a planet is so fast that
+        even a level path reaches the ground within seconds. """
+        self.set_throttle_50()
+        sleep(3)  # We must be moving to see where we go
+        path = self._planet_path()
+        if path is not None and path['climb'] >= ENTER_SC_MIN_CLIMB and not path['hit']:
+            return
+        self.ap_ckb('log+vce', 'Close to the planet, turning away from it first.')
+        self._climb_out()
+
+    def _detour_around_planet(self):
+        """ In supercruise, the station is behind the planet. Turning back would not help, as the planet is still in the
+        way when we return. Turn across instead and fly past its side, from where we can see the station. """
+        self.set_throttle_50()
+        self.ship_control.pitch_up_down(90)
+        for _ in range(3):  # If we were upside down, we still sink towards it
+            hit, secs = self._planet_ahead()
+            if not hit and secs == math.inf:
+                break
+            self.ship_control.pitch_up_down(45)
+        self._fly_on(PLANET_DETOUR_SECS)
 
     def jump(self, scr_reg):
         """ jump() happens after we are aligned to Target
@@ -2796,7 +2960,11 @@ class EDAutopilot:
         self.ship_control.pitch_up_down(20)
         return True
 
-    def waypoint_undock_seq(self):
+    def waypoint_undock_seq(self, while_launching=None):
+        """ Undock or take off, then go to supercruise.
+        @param while_launching: Optional function, called once the ship has left the pad while the docking computer flies
+        it out, e.g. to plot the route in the galaxy map in the meantime.
+        """
         self.update_ap_status("Executing Undocking/Launch")
 
         # Store current location (on planet or in space)
@@ -2818,6 +2986,7 @@ class EDAutopilot:
 
                 # Undock from station
                 self.undock()
+                self._while_launching(while_launching)
 
                 # need to wait until undock complete, that is when we are back in_space
                 # TODO - This maybe an FDEV error. On leaving a FC, no music was played so the journal never logged that we went into space.
@@ -2864,6 +3033,7 @@ class EDAutopilot:
 
                 # Undock from port
                 self.undock()
+                self._while_launching(while_launching)
 
                 # need to wait until undock complete, that is when we are back in_space
                 while self.jn.ship_state()['status'] != 'in_space':
@@ -2914,6 +3084,8 @@ class EDAutopilot:
             self.start_sco_monitoring()
             return True
 
+        if self.construction_assist_enabled and self.status.get_flag(FlagsHasLatLong):
+            self._climb_from_planet()  # We may have been dropped pointing at it
         self.set_throttle_100()
 
         # While Mass Locked, keep boosting.
@@ -2922,6 +3094,11 @@ class EDAutopilot:
                 self.keys.send('UseBoostJuice')
             sleep(1)
 
+        # After an emergency drop the FSD cools down for about 40 s, and the key does nothing until then
+        if self.status.get_flag(FlagsFsdCooldown):
+            logger.info('Waiting for the FSD cooldown before supercruise')
+            self.status.wait_for_flag_off(FlagsFsdCooldown, timeout=90)
+
         # Engage Supercruise
         self.keys.send('Supercruise')
 
@@ -2929,10 +3106,31 @@ class EDAutopilot:
         self.start_sco_monitoring()
 
         # Wait for jump to supercruise, keep boosting.
+        pressed = time.time()
+        jumps = self.jn.ship_state()['sc_start_jumps']
         while not self.status.get_flag(FlagsFsdJump):
             if boost:
                 self.keys.send('UseBoostJuice')
             sleep(1)
+            # The key is a toggle: press it again only if the FSD is not charging, e.g. it was ignored
+            if (time.time() - pressed > 25 and not self.status.get_flag(FlagsFsdCharging)
+                    and not self.status.get_flag(FlagsSupercruise)):
+                logger.warning('Supercruise did not start, pressing the key again')
+                self.status.wait_for_flag_off(FlagsFsdCooldown, timeout=90)
+                self.keys.send('Supercruise')
+                pressed = time.time()
+                jumps = self.jn.ship_state()['sc_start_jumps']
+            if self.status.get_flag(FlagsSupercruise):
+                break
+            # Close to a star (e.g. leaving a colonisation ship that orbits it, or after an emergency drop) the jump
+            # only starts towards the star's escape vector, which the compass shows while charging. Then the game
+            # never begins the countdown: no StartJump event. A normal start writes it 4-14 s after the key press.
+            if (self.construction_assist_enabled and time.time() - pressed > ESCAPE_VECTOR_AFTER
+                    and self.jn.ship_state()['sc_start_jumps'] == jumps
+                    and self.status.get_flag(FlagsFsdCharging) and not self.status.get_flag(FlagsFsdJump)):
+                self._align_to_escape_vector()
+                pressed = time.time()
+                jumps = self.jn.ship_state()['sc_start_jumps']
 
         # Wait for supercruise
         self.status.wait_for_flag_on(FlagsSupercruise, timeout=120)  # Slow when the servers are slow
@@ -2942,10 +3140,57 @@ class EDAutopilot:
 
         return True
 
+    def _align_to_escape_vector(self):
+        """ Turn to the escape vector on the compass while the FSD charges, until the jump to supercruise starts.
+        Overheating close to the star is expected meanwhile. Gives up after ESCAPE_VECTOR_SECS. """
+        self.ap_ckb('log+vce', 'Too close to the star for supercruise, lining up with the escape vector.')
+        self.set_throttle_50()  # Turns are tuned at 50%
+        end = time.time() + ESCAPE_VECTOR_SECS
+        while time.time() < end:
+            if self.status.get_flag(FlagsFsdJump) or self.status.get_flag(FlagsSupercruise):
+                return
+            if not self.status.get_flag(FlagsFsdCharging):
+                # The charge ran out before we were lined up: charge again, the key is a toggle
+                self.status.wait_for_flag_off(FlagsFsdCooldown, timeout=90)
+                self.keys.send('Supercruise')
+                self.status.wait_for_flag_on(FlagsFsdCharging, 5)
+                continue
+            off = self.get_nav_offset(self.scrReg)
+            if off is None:
+                logger.debug('Escape vector: no compass')
+                sleep(0.5)
+                continue
+            logger.debug(f"Escape vector: pit {off['pit']:.1f} yaw {off['yaw']:.1f}")
+            if abs(off['pit']) < 4 and abs(off['yaw']) < 4:
+                self.set_throttle_100()
+                sleep(1)
+            elif abs(off['pit']) >= abs(off['yaw']):
+                self.ship_control.pitch_up_down(off['pit'])
+            else:
+                self.ship_control.yaw_right_left(off['yaw'])
+        if self.status.get_flag(FlagsFsdCharging):
+            self.keys.send('Supercruise')  # Stop charging, it heats the ship
+        raise Exception('Could not line up with the escape vector of the star.')
+
     def waypoint_assist(self, keys, scr_reg):
         """ Processes the waypoints, performing jumps and sc assist if going to a station
         also can then perform trades if specific in the waypoints file."""
         self.waypoint.waypoint_assist(keys, scr_reg)
+
+    def _while_launching(self, action):
+        """ Run an action while the docking computer flies the ship out, once it has left the pad. """
+        if action is None:
+            return
+        if not self.status.wait_for_flag_off(FlagsDocked, timeout=60):
+            logger.warning('Still docked after launching, doing it after the launch')
+            return
+        sleep(1)  # Let the cockpit view settle after the pad
+        try:
+            action()
+        finally:
+            # A map that opened late must not stay open: the keys for leaving the station would go to it
+            sleep(1)
+            self.ship_control.goto_cockpit_view()
 
     def jump_to_system(self, scr_reg) -> bool:
         """ Jumps to the currently targeted system. Returns True if we successfully travel there, else False. """
@@ -3112,7 +3357,8 @@ class EDAutopilot:
             return FSDAssistReturn.Complete
         # else there is a destination in System, so let jump over to SC Assist
         else:
-            self.set_throttle_100()
+            if not self._lined_up_on_arrival:  # Else stay at 50%, the ship's Supercruise Assist can then take over
+                self.set_throttle_100()
             self.ap_ckb('log+vce', f"System reached, preparing for supercruise")
             sleep(1)
             return FSDAssistReturn.Partial
@@ -3157,6 +3403,19 @@ class EDAutopilot:
         self.ap_ckb('log', "The ship's Supercruise Assist is not active yet, continuing to steer")
         return False
 
+    def _planet_before_station(self, blocked: bool) -> bool:
+        """ With Construction Assist, are we flying into the planet while we steer to a station? Beyond a station in a
+        low orbit, our path often leads into the planet, so that only counts if the ship's Supercruise Assist will not
+        fly (it does not when the station is hidden), or if the ground is close.
+        @param blocked: The ship's Supercruise Assist stopped or did not take over. """
+        if not self.construction_assist_enabled or not self.status.get_flag(FlagsHasLatLong):
+            return False
+        hit, secs = self._planet_ahead()
+        if not hit or not self.status.get_flag(FlagsSupercruise):  # We may have dropped at the station meanwhile
+            return False
+        logger.debug(f'Planet ahead in sc_assist, {secs:.0f} s to the ground, assist not flying: {blocked}')
+        return blocked or secs < PLANET_GROUND_SECS
+
     def sc_assist(self, scr_reg, do_docking=True):
         """ Supercruise Assist loop to travel to target in system and perform autodock.
         """
@@ -3186,13 +3445,18 @@ class EDAutopilot:
 
         # Ensure we are 50%, don't want the loop of shame
         # Align Nav to target
-        if self.sca_requested_for:
+        already_flying = (self.construction_assist_enabled and self.sca_requested_for
+                          and self.status.get_flag2(Flags2SupercruiseAssistActive))
+        if already_flying:
+            logger.debug("The ship's Supercruise Assist has already taken over")
+        elif self.sca_requested_for:
             # The module is on and waits for us to point at the target, so do not fly away from it while turning.
             # It needs the throttle in the blue zone to take over, which is set below.
             self.set_throttle_0()
         else:
             self.set_throttle_50()
-        res = self.compass_align(scr_reg)  # Compass Align
+        if not already_flying:
+            self.compass_align(scr_reg)  # Compass Align
 
         self.ap_ckb('log+vce', 'Target Align')
         self.set_throttle_50()
@@ -3207,6 +3471,8 @@ class EDAutopilot:
 
         # Loop forever keeping tight align to target, until we get SC Disengage popup
         sca_active = False  # Is the ship's own Supercruise Assist module flying?
+        sca_stopped = False  # Has it stopped flying while we are still in supercruise?
+        planet_detours = 0
         while True:
             sleep(0.05)
             if self.construction_assist_enabled and self.interdiction_check():
@@ -3218,8 +3484,8 @@ class EDAutopilot:
                 continue
             if self.status.get_flag2(Flags2SupercruiseAssistActive) and not self._sc_disengage_active:
                 # The module steers, controls the speed and drops at the target, so do not touch the controls
-                if not sca_active:
-                    sca_active = True
+                if not sca_active or sca_stopped:
+                    sca_active, sca_stopped = True, False
                     self.ap_ckb('log+vce', "Ship's Supercruise Assist is flying")
                 sleep(0.5)
             elif (sca_active and not self._sc_disengage_active and not self.status.get_flag(FlagsSupercruise)
@@ -3236,6 +3502,26 @@ class EDAutopilot:
                 break
             elif (self.jn.ship_state()['status'] == 'in_supercruise' or self.status.get_flag(FlagsSupercruise) or
                     self._sc_disengage_active):
+                if sca_active and not sca_stopped and not self._sc_disengage_active:
+                    sca_stopped = True
+                    self.ap_ckb('log', "The ship's Supercruise Assist has stopped, steering ourselves.")
+                if self._planet_before_station(sca_stopped or bool(self.sca_requested_for and not sca_active)):
+                    planet_detours += 1
+                    if planet_detours > MAX_PLANET_DETOURS:
+                        self.set_throttle_0()
+                        raise Exception('The planet is still in the way of the station')
+                    self.ap_ckb('log+vce', 'The planet is in the way of the station. Flying past it.')
+                    self._detour_around_planet()
+                    self._avoid_planets = True  # Turning back to the station may take us towards the planet again
+                    try:
+                        self.compass_align(scr_reg)
+                        if self.sc_target_align(scr_reg) == ScTargetAlignReturn.Found:
+                            self.engage_supercruise_assist_module()
+                    except PlanetAhead:
+                        logger.debug('The planet is still in the way after flying past it')
+                    finally:
+                        self._avoid_planets = False
+                    continue
                 # Align and stay on target. If false is returned, we have lost the target behind us.
                 # self.set_speed_50()
                 align_res = self.sc_target_align(scr_reg)
